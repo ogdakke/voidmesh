@@ -48,6 +48,7 @@
     "clsx": "^2.1.1",
     "fflate": "^0.8.3",
     "gifenc": "^1.0.3",
+    "glisse": "1.0.1",
     "iconoir-react": "^7.12.2",
     "mediabunny": "^1.66.4",
     "miniray": "^0.3.1",
