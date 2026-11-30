@@ -12,6 +12,7 @@
         "clsx": "^2.1.1",
         "fflate": "^0.8.3",
         "gifenc": "^1.0.3",
+        "glisse": "1.0.1",
         "iconoir-react": "^7.12.2",
         "mediabunny": "^1.66.4",
         "miniray": "^0.3.1",
@@ -900,6 +901,8 @@
     "get-symbol-description": ["get-symbol-description@1.1.0", "", { "dependencies": { "call-bound": "^1.0.3", "es-errors": "^1.3.0", "get-intrinsic": "^1.2.6" } }, "sha512-w9UMqWwJxHNOvoNzSJ2oPF5wvYcvP7jUvYzhp67yEhTi17ZDBBC1z9pTdGuzjD+EFIqLSYRweZjqfiPzQ06Ebg=="],
 
     "gifenc": ["gifenc@1.0.3", "", {}, "sha512-xdr6AdrfGBcfzncONUOlXMBuc5wJDtOueE3c5rdG0oNgtINLD+f2iFZltrBRZYzACRbKr+mSVU/x98zv2u3jmw=="],
+
+    "glisse": ["glisse@1.0.1", "", { "peerDependencies": { "react": ">=18", "react-dom": ">=18" } }, "sha512-djfrne87v1drsvJch9tjfJUr/jQeziP1Y/skYRyfNHJ8NgVql2f83Hi5EvD/x36OeHi9kTxdMo3RigP/r3CzPA=="],
 
     "glob": ["glob@11.1.0", "", { "dependencies": { "foreground-child": "^3.3.1", "jackspeak": "^4.1.1", "minimatch": "^10.1.1", "minipass": "^7.1.2", "package-json-from-dist": "^1.0.0", "path-scurry": "^2.0.0" }, "bin": { "glob": "dist/esm/bin.mjs" } }, "sha512-vuNwKSaKiqm7g0THUBu2x7ckSs3XJLXE+2ssL7/MfTGPLLcrJQ/4Uq1CjPTtO5cCIiRxqvN6Twy1qOwhL0Xjcw=="],
 
