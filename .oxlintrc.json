@@ -4,10 +4,6 @@
   "ignorePatterns": ["opensrc/"],
   "jsPlugins": [
     {
-      "name": "react-hooks-js",
-      "specifier": "eslint-plugin-react-hooks"
-    },
-    {
       "name": "voidmesh-react-compiler",
       "specifier": "./plugins/oxlint-react-compiler.js"
     },
@@ -29,21 +25,20 @@
     "react/no-is-mounted": "warn",
     "react/require-render-return": "error",
     "react/no-unknown-property": "warn",
-    "react-hooks-js/set-state-in-render": "error",
-    "react-hooks-js/immutability": "error",
-    "react-hooks-js/refs": "error",
-    "react-hooks-js/purity": "error",
-    "react-hooks-js/hooks": "error",
-    "react-hooks-js/set-state-in-effect": "error",
-    "react-hooks-js/globals": "error",
-    "react-hooks-js/error-boundaries": "error",
-    "react-hooks-js/preserve-manual-memoization": "error",
-    "react-hooks-js/unsupported-syntax": "error",
-    "react-hooks-js/component-hook-factories": "error",
-    "react-hooks-js/static-components": "error",
-    "react-hooks-js/use-memo": "error",
-    "react-hooks-js/void-use-memo": "error",
-    "react-hooks-js/incompatible-library": "error",
+    "react/set-state-in-render": "error",
+    "react/immutability": "error",
+    "react/refs": "error",
+    "react/purity": "error",
+    "react/hooks": "error",
+    "react/set-state-in-effect": "error",
+    "react/globals": "error",
+    "react/error-boundaries": "error",
+    "react/preserve-manual-memoization": "error",
+    "react/unsupported-syntax": "error",
+    "react/static-components": "error",
+    "react/use-memo": "error",
+    "react/void-use-memo": "error",
+    "react/incompatible-library": "error",
     "voidmesh-react-compiler/no-manual-memoization": "error",
     "voidmesh-import-policy/enforce-layer-boundaries": "error",
     "voidmesh-import-policy/prefer-package-imports": "error",
@@ -61,9 +56,9 @@
       ],
       "rules": {
         "vitest/expect-expect": "off",
-        "react-hooks-js/globals": "off",
-        "react-hooks-js/set-state-in-effect": "off",
-        "react-hooks-js/refs": "off",
+        "react/globals": "off",
+        "react/set-state-in-effect": "off",
+        "react/refs": "off",
         "react/only-export-components": "off"
       }
     }
