@@ -233,9 +233,9 @@ export class CanvasSelectionController {
     }
 
     const currentState = canvasStore.getState();
-    if (
-      !(currentState.selectedEntityIds.has(entityId) && currentState.selectedEntityIds.size > 1)
-    ) {
+    if (!(
+      currentState.selectedEntityIds.has(entityId) && currentState.selectedEntityIds.size > 1
+    )) {
       if (!currentState.selectedEntityIds.has(entityId)) {
         canvasStore.replaceSelection([entityId]);
       }
