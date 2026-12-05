@@ -87,7 +87,7 @@ export function SliderPicker({
 
   // Store callbacks in refs to avoid effect dependency issues
   const callbacksRef = useRef({ onValueChange, onValueCommit, onInteractionStart });
-  // oxlint-disable-next-line react-hooks-js/refs -- callback ref pattern: only read in effects/event handlers, not during render output
+  // oxlint-disable-next-line react/refs -- callback ref pattern: only read in effects/event handlers, not during render output
   callbacksRef.current = { onValueChange, onValueCommit, onInteractionStart };
 
   // Sync centered value only when value changes externally (not from our own commit)
