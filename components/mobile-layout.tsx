@@ -11,9 +11,9 @@ import {
 import { Canvas } from "./canvas";
 import { MediaControls } from "./media-controls/media-controls.tsx";
 import { MobileControls } from "./mobile-controls.tsx";
-import { BottomBarItem, MobileBottomBar } from "./mobile-bottom/mobile-bottom-bar.tsx";
-import { useMobileBarItems, type MobileBarItem } from "./mobile-bottom/use-mobile-bar-items.ts";
-import { debugBarItem, items } from "./mobile-bottom/bar-items.ts";
+import { MobileBottomBar } from "./mobile-bottom/mobile-bottom-bar.tsx";
+import { useMobileBarItems } from "./mobile-bottom/use-mobile-bar-items.ts";
+import { debugBarItem } from "./mobile-bottom/bar-items.ts";
 import { DeleteDropZone } from "./delete-drop-zone/delete-drop-zone.tsx";
 import { ActionLayer } from "./action-layer/action-layer.tsx";
 import { CopyPasteDrawer } from "./action-layer/copy-paste-drawer.tsx";
@@ -80,31 +80,45 @@ function MobileFloat({ isLandscape }: { isLandscape: boolean }) {
       </div>
 
       <MobileBottomBar
-        items={items}
-        onChange={(item) => setActiveItem(item as MobileBarItem | null)}
+        tabs={[
+          {
+            value: "style",
+            label: "Style",
+            icon: <Component />,
+            disabled: disabledByItem["style"],
+          },
+          {
+            value: "parameters",
+            label: "Params",
+            icon: <ControlSlider style={{ marginInline: "1px -1px" }} />,
+            disabled: disabledByItem["parameters"],
+          },
+          {
+            value: "colors",
+            label: "Colors",
+            icon: <Palette />,
+            disabled: disabledByItem["colors"],
+          },
+          {
+            value: "adjustments and post-processing",
+            label: "Adjust",
+            icon: <ColorFilter />,
+            disabled: disabledByItem["adjustments and post-processing"],
+          },
+          ...(debugMode
+            ? [
+                {
+                  value: debugBarItem,
+                  label: "Debug",
+                  icon: <Settings />,
+                  disabled: disabledByItem[debugBarItem],
+                },
+              ]
+            : []),
+        ]}
         value={activeItem}
-      >
-        <BottomBarItem label="style" disabled={disabledByItem["style"]}>
-          <Component />
-        </BottomBarItem>
-        <BottomBarItem label="parameters" disabled={disabledByItem["parameters"]}>
-          <ControlSlider style={{ marginInline: "1px -1px" }} />
-        </BottomBarItem>
-        <BottomBarItem label="colors" disabled={disabledByItem["colors"]}>
-          <Palette />
-        </BottomBarItem>
-        <BottomBarItem
-          label="adjustments and post-processing"
-          disabled={disabledByItem["adjustments and post-processing"]}
-        >
-          <ColorFilter />
-        </BottomBarItem>
-        {debugMode && (
-          <BottomBarItem label={debugBarItem} disabled={disabledByItem[debugBarItem]}>
-            <Settings />
-          </BottomBarItem>
-        )}
-      </MobileBottomBar>
+        onChange={setActiveItem}
+      />
     </div>
   );
 }
