@@ -60,6 +60,11 @@ bun run bench:render:record -- --scenario multi-72-unique-cached-composition
 bun run bench:render:record -- --scenario pan-61-unique-mixed-paused-videos --suite many-entity
 ```
 
+Pass `--decoded-sources` when a scenario uploads images. The synthetic images are made
+on a canvas, and resizing those costs very different amounts than resizing the decoded
+files the app holds; the flag encodes and decodes each one first. Set `BENCH_CHROME_ARGS`
+to the extra Chrome switches a machine needs, such as those that turn WebGPU on in Linux.
+
 The 72-image scenario guards realistic high-entropy composition: every static
 image owns a distinct resident texture, so it exercises many z-ordered texture
 runs without relying on duplicated-source synthetic scale.

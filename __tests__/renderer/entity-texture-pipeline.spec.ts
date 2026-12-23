@@ -35,7 +35,10 @@ describe("EntityTexturePipeline shared image sources", () => {
         }
 
         getContext() {
-          return { drawImage: vi.fn<CanvasRenderingContext2D["drawImage"]>() };
+          return {
+            clearRect: vi.fn<CanvasRenderingContext2D["clearRect"]>(),
+            drawImage: vi.fn<CanvasRenderingContext2D["drawImage"]>(),
+          };
         }
       },
     );
@@ -322,6 +325,49 @@ describe("EntityTexturePipeline shared image sources", () => {
     if (entity.mediaSource.type === "image") releaseImageAsset(entity.mediaSource.asset);
   });
 
+  test("copies the resize canvas once for a frame's worth of uploads", () => {
+    const sizes = [
+      { width: 100, height: 75 },
+      { width: 60, height: 45 },
+      { width: 40, height: 30 },
+    ];
+    const entities = sizes.map((_, index) =>
+      createTestEntity({ id: `batched-${index}`, shaderParams: { showOriginal: true } }),
+    );
+    const sources = sizes.map((size) => createTexture(size.width, size.height));
+    const stage = createTexture(200, 75);
+    const device = createDevice([...sources, stage]);
+    const copyTextureToTexture = vi.fn<GPUCommandEncoder["copyTextureToTexture"]>();
+    const commands = {} as GPUCommandBuffer;
+    vi.mocked(device.createCommandEncoder).mockReturnValue({
+      copyTextureToTexture,
+      finish: () => commands,
+    } as unknown as GPUCommandEncoder);
+    const pipeline = new EntityTexturePipeline({ device, colorConfig, texturePool: null });
+
+    pipeline.beginFrame(false);
+    entities.forEach((entity, index) => {
+      pipeline.renderEntityToTexture(entity, {} as GPUCommandEncoder, sizes[index]);
+    });
+    pipeline.flushSourceUploads();
+
+    expect(device.queue.copyExternalImageToTexture).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(device.queue.copyExternalImageToTexture).mock.calls[0]?.[1].texture).toBe(
+      stage,
+    );
+    expect(copyTextureToTexture.mock.calls.map(([, target]) => target.texture)).toEqual(sources);
+    expect(copyTextureToTexture.mock.calls.map(([, , size]) => size)).toEqual(
+      sizes.map(({ width, height }) => [width, height]),
+    );
+    expect(device.queue.submit).toHaveBeenCalledExactlyOnceWith([commands]);
+
+    pipeline.destroy();
+    expect(stage.destroy).toHaveBeenCalledOnce();
+    for (const entity of entities) {
+      if (entity.mediaSource.type === "image") releaseImageAsset(entity.mediaSource.asset);
+    }
+  });
+
   test("keeps original video frames on the zero-copy external path", () => {
     const entity = createTestEntity({
       id: "original-video",
@@ -368,7 +414,9 @@ function createDevice(sourceTextures: GPUTexture[]): GPUDevice {
   const device = {
     queue: {
       copyExternalImageToTexture: vi.fn<GPUQueue["copyExternalImageToTexture"]>(),
+      submit: vi.fn<GPUQueue["submit"]>(),
     },
+    createCommandEncoder: vi.fn<GPUDevice["createCommandEncoder"]>(),
     createSampler: vi.fn<GPUDevice["createSampler"]>(() => ({}) as GPUSampler),
     createBindGroupLayout: vi.fn<GPUDevice["createBindGroupLayout"]>(
       () => ({}) as GPUBindGroupLayout,
