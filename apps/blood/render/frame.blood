@@ -14,7 +14,8 @@ pub const OP_GROW: u32 = 3
 pub const OP_UPLOAD: u32 = 4
 /// `texture, layer, clear`: start a pass into it.
 pub const OP_BEGIN: u32 = 5
-/// `pipe, variant, source, aux, uniforms, x, y, w, h`: one full draw into that region.
+/// `pipe, variant, source, aux, uniforms, x, y, w, h, clip x, y, w, h`: one draw over that region,
+/// of which only the clip is written.
 pub const OP_DRAW: u32 = 6
 pub const OP_END: u32 = 7
 /// Start the canvas's own pass and draw its grid.

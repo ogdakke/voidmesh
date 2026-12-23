@@ -59,6 +59,15 @@ pub struct GpuMat {
 
 const NO_GPU: GpuMat = GpuMat { x: 0.0, y: 0.0, w: 0.0, h: 0.0, layer: 0, state: 0, flags: 0, pad0: 0 }
 
+/// A result at a size its material no longer shows, kept for a zoom back.
+@derive(Copy)
+struct Spare { size: Size, tile: Option<Tile>, own: u32, rev: u32, gpu: GpuMat, used: u64 }
+
+/// Spares a material keeps: a zoom passes few of the tiers.
+const SPARES: u64 = 3
+/// Frames a spare lasts once the atlas would have to grow to keep it.
+const SPARE_FRAMES: u64 = 300
+
 struct Material {
     asset: u32
     look: u32
@@ -74,6 +83,10 @@ struct Material {
     seen: u64 = 0
     want: f32 = 0.0
     gpu: GpuMat = NO_GPU
+    spares: Vec<Spare> = []
+    /// The part of a moving effect's result that shows, in uv; only that is processed.
+    part: Box2 = Box2 { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }
+    partial: bool = false
 }
 
 /// A material in a run, and the longest world side it has there.
@@ -89,7 +102,11 @@ struct Source { key: u64, size: Size, id: u32, rev: u32, used: u64 }
 struct Dest { texture: u32, layer: u32, x: u32, y: u32, size: Size }
 
 @derive(Copy)
-struct Job { source: u32, block: u32, variant: u32, dest: Dest }
+struct Job { source: u32, block: u32, variant: u32, dest: Dest, clip: Clip }
+
+/// Texels of a target a draw may touch.
+@derive(Copy)
+struct Clip { x: u32, y: u32, w: u32, h: u32 }
 
 pub struct Budgets {
     /// Materials first processed in a frame, and size changes.
@@ -149,6 +166,8 @@ pub struct Scene {
     priv now: u64 = 0
     priv last_zoom: f32 = 0.0
     priv still: u32 = 0
+    /// Spares there are, over all materials.
+    priv spares: u64 = 0
 }
 
 pub fn Scene.new() -> Scene {
@@ -205,6 +224,7 @@ priv fn Scene.release(mut s: Scene, m: u32) {
     s.materials[i].refs -= 1
     if s.materials[i].refs > 0 { return }
     s.drop_result(m)
+    while s.materials[i].spares.len() > 0 { s.drop_spare(i, 0) }
     let _ = s.mat_index.remove(material_key(s.materials[i].asset, s.materials[i].look))
     s.free_mats.push(m)
 }
@@ -232,9 +252,84 @@ priv fn Scene.drop_result(mut s: Scene, m: u32) {
     s.show(m, NO_GPU)
 }
 
+/// Set a material's result aside rather than give it up.
+priv fn Scene.set_aside(mut s: Scene, m: u32) {
+    let i = m.to_u64()
+    if s.materials[i].size.w == 0 { return }
+    let was = Spare {
+        size: s.materials[i].size, tile: s.materials[i].tile, own: s.materials[i].own
+        rev: s.materials[i].rev, gpu: s.materials[i].gpu, used: s.now
+    }
+    s.materials[i].tile = .None
+    s.materials[i].own = 0
+    s.materials[i].size = Size { w: 0, h: 0 }
+    if s.materials[i].spares.len() == SPARES { s.drop_spare(i, 0) }
+    s.materials[i].spares.push(was)
+    s.spares += 1
+}
+
+/// Show the spare of `size` if there's one of the picture as it is now; whether there was.
+priv fn Scene.take_spare(mut s: Scene, m: u32, size: Size) -> bool {
+    let i = m.to_u64()
+    for k in 0..s.materials[i].spares.len() {
+        let was = s.materials[i].spares[k]
+        if was.size.w != size.w || was.size.h != size.h { continue }
+        if was.rev != s.assets[s.materials[i].asset.to_u64()].rev { continue }
+        let _ = s.materials[i].spares.remove_copy(k) catch { NotFound { .. } => { return false } }
+        s.spares -= 1
+        s.set_aside(m)
+        s.materials[i].tile = was.tile
+        s.materials[i].own = was.own
+        s.materials[i].size = was.size
+        s.materials[i].rev = was.rev
+        s.show(m, was.gpu)
+        return true
+    }
+    false
+}
+
+priv fn Scene.drop_spare(mut s: Scene, i: u64, k: u64) {
+    let was = s.materials[i].spares[k]
+    let _ = s.materials[i].spares.remove_copy(k) catch { NotFound { .. } => { return } }
+    s.spares -= 1
+    if was.tile is .Some(t) { s.atlas.free(t) }
+    if was.own != 0 {
+        s.frame.op(OP_DROP, [was.own])
+        s.texture_bytes -= was.size.pixels() * 4
+    }
+}
+
+/// Drop the oldest spares, in the atlas or with textures of their own, last used before `before`:
+/// a quarter of them at a time; whether there were any.
+priv fn Scene.drop_spares(mut s: Scene, tiles: bool, before: u64) -> bool {
+    if s.spares == 0 { return false }
+    let old: Vec<(u64, u64)> = []
+    for i in 0..s.materials.len() {
+        for was in s.materials[i].spares {
+            if was.tile.is_some() == tiles && was.used < before { old.push((was.used, i)) }
+        }
+    }
+    if old.is_empty() { return false }
+    old.sort()
+    for n in 0..(old.len() / 4 + 1) {
+        let i = old[n].1
+        for k in 0..s.materials[i].spares.len() {
+            let was = s.materials[i].spares[k]
+            if was.used == old[n].0 && was.tile.is_some() == tiles {
+                s.drop_spare(i, k)
+                break
+            }
+        }
+    }
+    true
+}
+
 /// Forget what was made for the entity at `slot`, so it's made again.
 pub fn Scene.forget(mut s: Scene, slot: u64) {
-    if slot < s.insts.len() { s.drop_result(s.insts[slot].mat) }
+    if slot >= s.insts.len() { return }
+    let m = s.insts[slot].mat
+    s.drop_result(m)
+    while s.materials[m.to_u64()].spares.len() > 0 { s.drop_spare(m.to_u64(), 0) }
 }
 
 /// Follow what changed in the store.
@@ -342,6 +437,33 @@ priv fn Scene.look_around(mut s: Scene, mut st: Store) {
         }
     }
     s.stats.visible = s.visible.len().to_u32()
+    s.find_parts(st, view, from, dragging)
+}
+
+/// Which part of each moving effect shows, over all its instances.
+priv fn Scene.find_parts(mut s: Scene, st: Store, view: Box2, from: Box2, dragging: bool) {
+    let any = false
+    for m in s.visible {
+        let i = m.to_u64()
+        if !st.params[s.materials[i].look.to_u64()].animated() { continue }
+        s.materials[i].part = Box2 { x0: 1.0, y0: 1.0, x1: 0.0, y1: 0.0 }
+        any = true
+    }
+    if !any { return }
+    for r in s.shown {
+        for i in (r.to_u64() * RUN)..std.num.min((r.to_u64() + 1) * RUN, s.insts.len()) {
+            let e = s.insts[i]
+            let m = e.mat.to_u64()
+            if !st.params[s.materials[m].look.to_u64()].animated() || e.w <= 0.0 || e.h <= 0.0 { continue }
+            let at = if dragging && (e.flags & 1) != 0 { from } else { view }
+            if !Box2.from_rect(e.x, e.y, e.w, e.h).hits(at) { continue }
+            let b = s.materials[m].part
+            s.materials[m].part = Box2 {
+                x0: b.x0.min(((at.x0 - e.x) / e.w).max(0.0)), y0: b.y0.min(((at.y0 - e.y) / e.h).max(0.0))
+                x1: b.x1.max(((at.x1 - e.x) / e.w).min(1.0)), y1: b.y1.max(((at.y1 - e.y) / e.h).min(1.0))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- sizes
@@ -456,14 +578,17 @@ priv fn Scene.upload(mut s: Scene, asset: u32, texture: u32, layer: u32, x: u32,
 /// A tile, making room by letting go of the ones unseen for longest.
 priv fn Scene.tile(mut s: Scene, size: Size) -> Option<Tile> {
     loop {
+        if s.atlas.full(size.w, size.h) && s.now > SPARE_FRAMES && s.drop_spares(true, s.now - SPARE_FRAMES) { continue }
         if s.atlas.alloc(size.w, size.h) is .Some(t) {
             if s.atlas.layers > s.atlas_layers {
-                s.atlas_layers = std.num.min(std.num.max(s.atlas.layers, s.atlas_layers * 2), s.atlas.max_layers)
+                // A quarter more at a time: each growth copies the atlas, but the spare room is memory.
+                let more = s.atlas_layers + std.num.max(s.atlas_layers / 4, 2)
+                s.atlas_layers = std.num.min(std.num.max(s.atlas.layers, more), s.atlas.max_layers)
                 s.frame.op(OP_GROW, [s.atlas_layers])
             }
             return .Some(t)
         }
-        if !s.evict(true) { return .None }
+        if !s.drop_spares(true, s.now + 1) && !s.evict(true) { return .None }
     }
 }
 
@@ -517,9 +642,11 @@ priv fn Scene.process(mut s: Scene, st: Store, clock: f32) {
         let tier = tier_size(media, projected)
         let size = if (moves || video) && s.screen_sized { screen_size(media, projected) } else { tier }
         let have = s.materials[i].size
-        let fresh = s.materials[i].rev != s.assets[a].rev || (moves && s.materials[i].time != time)
+        let fresh = s.materials[i].rev != s.assets[a].rev || (moves && (s.materials[i].time != time || s.materials[i].partial))
         let same = have.w == size.w && have.h == size.h
         if p.animated() { s.busy = true }
+        let kept = !moves && !video
+        if kept && !same && s.take_spare(m, size) { continue }
         if have.w == 0 {
             // Reading a large original costs, however small it ends up.
             let cost = std.num.max(size.pixels(), media.pixels() / 32)
@@ -554,6 +681,19 @@ priv fn Scene.process(mut s: Scene, st: Store, clock: f32) {
     if s.stats.unready > 0 || s.stats.waiting > 0 || !settled { s.busy = true }
 }
 
+/// Make way for `m`'s result at another size, keeping a still's.
+priv fn Scene.retire(mut s: Scene, m: u32, p: Params) {
+    let i = m.to_u64()
+    let a = s.materials[i].asset.to_u64()
+    let still = !p.uses_time() && (s.assets[a].flags & ASSET_VIDEO) == 0
+    if still && s.materials[i].size.w != 0 && s.materials[i].rev == s.assets[a].rev {
+        s.set_aside(m)
+    } else {
+        // Nothing reads the old tile before this frame's passes write it.
+        s.drop_result(m)
+    }
+}
+
 /// Make material `m`'s result at `size` from its source at `source`.
 priv fn Scene.render(mut s: Scene, m: u32, p: Params, media: Size, size: Size, source: Size, time: f32) {
     let i = m.to_u64()
@@ -562,15 +702,14 @@ priv fn Scene.render(mut s: Scene, m: u32, p: Params, media: Size, size: Size, s
     if have.w != size.w || have.h != size.h {
         let tile: Option<Tile> = .None
         if size.longest() <= TILE_MAX {
-            // Its old tile goes first: nothing reads it before this frame's passes write it.
-            s.drop_result(m)
+            s.retire(m, p)
             tile = s.tile(size)
             if tile is .None {
                 s.stats.unready += 1
                 return
             }
         } else {
-            s.drop_result(m)
+            s.retire(m, p)
             s.materials[i].own = s.texture(size, OUTPUT)
         }
         s.materials[i].tile = tile
@@ -597,7 +736,9 @@ priv fn Scene.render(mut s: Scene, m: u32, p: Params, media: Size, size: Size, s
     let variant = p.effect() * 8 + p.kind()
     if p.one_pass() {
         set_origin(mut base, dest.x, dest.y)
-        let job = Job { source: src, block: s.frame.block(base), variant, dest }
+        let clip = if p.animated() { s.part_of(i, dest) } else { dest.all() }
+        s.materials[i].partial = clip.w < size.w || clip.h < size.h
+        let job = Job { source: src, block: s.frame.block(base), variant, dest, clip }
         if dest.texture == 0 { s.jobs.push(job) } else { s.draw_job(job, true) }
         return
     }
@@ -656,7 +797,7 @@ priv fn Scene.chain(mut s: Scene, p: Params, src: u32, look: [u32; 128], variant
     if !p.has_post() {
         set_origin(mut base, dest.x, dest.y)
         let block = s.frame.block(base)
-        s.draw_job(Job { source: from, block, variant, dest }, dest.texture != 0)
+        s.draw_job(Job { source: from, block, variant, dest, clip: dest.all() }, dest.texture != 0)
         return
     }
     let b = s.scratch_for(size, STEP_EFFECT)
@@ -670,7 +811,7 @@ priv fn Scene.chain(mut s: Scene, p: Params, src: u32, look: [u32; 128], variant
     set_origin(mut base, dest.x, dest.y)
     let block = s.frame.block(base)
     s.begin(dest, dest.texture != 0)
-    s.draw(PIPE_POST, 0, b, glow, block, dest)
+    s.draw(PIPE_POST, 0, b, glow, block, dest, dest.all())
     s.frame.op(OP_END, [])
 }
 
@@ -734,21 +875,36 @@ priv fn Scene.pass(mut s: Scene, pipe: u32, variant: u32, src: u32, aux: u32, to
     let dest = Dest { texture: to, layer: 0, x: 0, y: 0, size }
     let block = s.frame.block(u)
     s.begin(dest, pipe != PIPE_GLOW_UP)
-    s.draw(pipe, variant, src, aux, block, dest)
+    s.draw(pipe, variant, src, aux, block, dest, dest.all())
     s.frame.op(OP_END, [])
+}
+
+@inline priv fn Dest.all(d: Dest) -> Clip { Clip { x: d.x, y: d.y, w: d.size.w, h: d.size.h } }
+
+/// The texels of `d` that show, and one more around them for filtering.
+priv fn Scene.part_of(s: Scene, i: u64, d: Dest) -> Clip {
+    let b = s.materials[i].part
+    let w = d.size.w.to_f32()
+    let h = d.size.h.to_f32()
+    let x0 = (std.f32.floor(b.x0 * w) - 1.0).max(0.0).to_u32()
+    let y0 = (std.f32.floor(b.y0 * h) - 1.0).max(0.0).to_u32()
+    let x1 = (std.f32.ceil(b.x1 * w) + 1.0).min(w).to_u32()
+    let y1 = (std.f32.ceil(b.y1 * h) + 1.0).min(h).to_u32()
+    if x1 <= x0 || y1 <= y0 { return Clip { x: d.x, y: d.y, w: 1, h: 1 } }
+    Clip { x: d.x + x0, y: d.y + y0, w: x1 - x0, h: y1 - y0 }
 }
 
 priv fn Scene.begin(mut s: Scene, d: Dest, clear: bool) {
     s.frame.op(OP_BEGIN, [d.texture, d.layer, if clear { 1 } else { 0 }])
 }
 
-priv fn Scene.draw(mut s: Scene, pipe: u32, variant: u32, src: u32, aux: u32, block: u32, d: Dest) {
-    s.frame.op(OP_DRAW, [pipe, variant, src, aux, block, d.x, d.y, d.size.w, d.size.h])
+priv fn Scene.draw(mut s: Scene, pipe: u32, variant: u32, src: u32, aux: u32, block: u32, d: Dest, c: Clip) {
+    s.frame.op(OP_DRAW, [pipe, variant, src, aux, block, d.x, d.y, d.size.w, d.size.h, c.x, c.y, c.w, c.h])
 }
 
 priv fn Scene.draw_job(mut s: Scene, j: Job, clear: bool) {
     s.begin(j.dest, clear)
-    s.draw(PIPE_EFFECT, j.variant, j.source, GLYPHS, j.block, j.dest)
+    s.draw(PIPE_EFFECT, j.variant, j.source, GLYPHS, j.block, j.dest, j.clip)
     s.frame.op(OP_END, [])
 }
 
@@ -764,7 +920,7 @@ priv fn Scene.flush_jobs(mut s: Scene) {
             layer = j.dest.layer
             s.begin(j.dest, false)
         }
-        s.draw(PIPE_EFFECT, j.variant, j.source, GLYPHS, j.block, j.dest)
+        s.draw(PIPE_EFFECT, j.variant, j.source, GLYPHS, j.block, j.dest, j.clip)
     }
     s.frame.op(OP_END, [])
     s.jobs.clear()
@@ -819,7 +975,7 @@ pub fn Scene.plan(mut s: Scene, mut st: Store, clock: f32) {
     s.sync(mut st)
     s.look_around(mut st)
     s.process(st, clock)
-    while s.texture_bytes > s.budgets.bytes && s.evict(false) {}
+    while s.texture_bytes > s.budgets.bytes && (s.drop_spares(false, s.now + 1) || s.evict(false)) {}
     s.sweep()
     s.compose(st)
     s.frame.finish()

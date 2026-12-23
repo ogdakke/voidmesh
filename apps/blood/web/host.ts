@@ -137,6 +137,7 @@ export class WebGpuHost {
   readonly #alphaUploads: Upload[] = [];
   #opaqueStage: Stage | null = null;
   #alphaStage: Stage | null = null;
+  readonly #stageTextures: Map<GPUTextureFormat, GPUTexture> = new Map();
   readonly #doomed: GPUTexture[] = [];
   readonly stats: HostStats = {
     atlasBytes: 0,
@@ -291,6 +292,7 @@ export class WebGpuHost {
     for (const { texture } of this.#textures.values()) texture.destroy();
     this.#textures.clear();
     for (const texture of [this.#atlas, this.#blank, this.#glyphs]) texture?.texture.destroy();
+    for (const texture of this.#stageTextures.values()) texture.destroy();
     for (const buffer of [
       this.#uniforms,
       this.#insts,
@@ -357,6 +359,7 @@ export class WebGpuHost {
           const aux = next();
           const block = next();
           const [x, y, width, height] = [next(), next(), next(), next()];
+          const [clipX, clipY, clipWidth, clipHeight] = [next(), next(), next(), next()];
           const pipeline = this.#pipeline(pipe, variant, source >= VIDEO_BIT, format);
           if (pipeline !== bound) {
             pass.setPipeline(pipeline);
@@ -364,7 +367,7 @@ export class WebGpuHost {
           }
           pass.setBindGroup(0, this.#processBind(source, aux), [block * BLOCK_BYTES]);
           pass.setViewport(x, y, width, height, 0, 1);
-          pass.setScissorRect(x, y, width, height);
+          pass.setScissorRect(clipX, clipY, clipWidth, clipHeight);
           pass.draw(3);
           break;
         }
@@ -672,8 +675,7 @@ export class WebGpuHost {
     }
   }
 
-  /** Resize what's pending on one canvas and copy each picture from it: reading a canvas costs
-   * the same however much of it is read. */
+  /** Resize what's pending on one canvas, a batch at a time. */
   #flushUploads(pending: Upload[], alpha: boolean): void {
     let start = 0;
     while (start < pending.length) {
@@ -701,13 +703,53 @@ export class WebGpuHost {
         const { source, stageX, stageY, width, height } = pending[index]!;
         stage.context.drawImage(source.image, stageX, stageY, width, height);
       }
-      for (let index = start; index < end; index++) {
-        const upload = pending[index]!;
-        this.#copy(stage.canvas, upload.stageX, upload.stageY, upload);
-      }
+      this.#copyStage(stage.canvas, pending.slice(start, end), used, y + row);
       start = end;
     }
     pending.length = 0;
+  }
+
+  /**
+   * Copy a batch's pictures from the canvas they were resized on. Every copy from a canvas costs
+   * a snapshot of all of it, so it's read once, into a texture the pictures are copied from.
+   */
+  #copyStage(canvas: OffscreenCanvas, uploads: Upload[], width: number, height: number): void {
+    const [only] = uploads;
+    if (only && uploads.length === 1) {
+      this.#copy(canvas, only.stageX, only.stageY, only);
+      return;
+    }
+    const encoder = this.#device.createCommandEncoder({ label: "Blood uploads" });
+    for (const format of new Set(uploads.map(({ target }) => target.format))) {
+      const stage = this.#getStageTexture(format, width, height);
+      this.#device.queue.copyExternalImageToTexture(
+        { source: canvas },
+        { texture: stage, colorSpace: this.#color.textureColorSpace },
+        [width, height],
+      );
+      for (const upload of uploads) {
+        if (upload.target.format !== format) continue;
+        encoder.copyTextureToTexture(
+          { texture: stage, origin: [upload.stageX, upload.stageY] },
+          { texture: upload.target, origin: [upload.x, upload.y, upload.layer] },
+          [upload.width, upload.height],
+        );
+      }
+    }
+    this.#device.queue.submit([encoder.finish()]);
+  }
+
+  #getStageTexture(format: GPUTextureFormat, width: number, height: number): GPUTexture {
+    const existing = this.#stageTextures.get(format);
+    if (existing && existing.width >= width && existing.height >= height) return existing;
+    const { texture } = this.#makeTexture(
+      Math.max(width, existing?.width ?? 0),
+      Math.max(height, existing?.height ?? 0),
+      format,
+    );
+    existing?.destroy();
+    this.#stageTextures.set(format, texture);
+    return texture;
   }
 
   #getStage(alpha: boolean, width: number, height: number): Stage {

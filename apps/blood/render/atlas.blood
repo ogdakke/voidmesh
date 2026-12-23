@@ -71,6 +71,19 @@ pub fn Atlas.alloc(mut a: Atlas, w: u32, h: u32) -> Option<Tile> {
     .Some(a.tile(at, 0, w, h))
 }
 
+/// Whether `w` × `h` texels need another layer.
+pub fn Atlas.full(a: Atlas, w: u32, h: u32) -> bool {
+    let sw = round_up(w, 8)
+    let sh = round_up(h, 16)
+    for f in a.fill { if f + sh <= ATLAS_SIDE { return false } }
+    for f in a.shelves {
+        if f.h == sh && f.used + sw <= ATLAS_SIDE { return false }
+        if f.live == 0 && f.h > sh && f.h <= sh * 2 { return false }
+        if f.h == sh { for g in f.gaps { if g.w >= sw { return false } } }
+    }
+    true
+}
+
 priv fn drop_gap(mut gaps: Vec<Gap>, g: u64) {
     let last = gaps.len() - 1
     gaps[g] = gaps[last]

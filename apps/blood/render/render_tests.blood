@@ -2,7 +2,7 @@ namespace voidmesh
 
 /// Read `f`'s ops back: how many of `code` there are.
 fn ops_of(f: Frame, code: u32) -> u64 {
-    let lens: [u64; 11] = [0, 4, 1, 1, 7, 3, 9, 0, 0, 2, 2]
+    let lens: [u64; 11] = [0, 4, 1, 1, 7, 3, 13, 0, 0, 2, 2]
     let n: u64 = 0
     let i: u64 = 0
     while i < f.ops.len() {
@@ -133,4 +133,41 @@ test "videos draw between the tiles around them, in order" {
     assert ops_of(s.frame, OP_OWN) == 3
     assert ops_of(s.frame, OP_TILES) == 4
     assert s.stats.uploads == 2
+}
+
+test "a zoom back shows what was made on the way" {
+    let (s, st) = canvas(8, 8, original())
+    for _ in 0..4 { plan(mut s, mut st, 0.0) }
+    st.cam.zoom = 6.0
+    for _ in 0..8 { plan(mut s, mut st, 0.0) }
+    st.cam.zoom = 1.0
+    plan(mut s, mut st, 0.0)
+    assert s.stats.uploads == 0 && s.stats.waiting == 0
+    // A new picture outdates the spares too.
+    for a in 0..8 { s.touch_asset(a.to_u32()) }
+    st.cam.zoom = 6.0
+    let made: u32 = 0
+    for _ in 0..8 {
+        plan(mut s, mut st, 0.0)
+        made += s.stats.uploads
+    }
+    assert made > 0
+    // Every tile goes with its material.
+    st.select_all(true)
+    st.remove_selected()
+    plan(mut s, mut st, 0.0)
+    assert s.atlas.live == 0
+}
+
+test "only what shows of a moving effect is processed" {
+    let p = Params { shader: .Glass, glass_kind: GLASS_FLOWING, post: false, ..Params.default() }
+    let (s, st) = canvas(1, 1, p)
+    st.cam.zoom = 20.0
+    st.cam.offset = Vec2 { x: 16.0, y: 0.0 }
+    plan(mut s, mut st, 0.0)
+    plan(mut s, mut st, 0.1)
+    let i: u64 = 0
+    while s.frame.ops[i] != OP_DRAW { i += 1 }
+    let full = s.frame.ops[i + 8]
+    assert s.frame.ops[i + 12] < full
 }
