@@ -89,6 +89,7 @@ interface CliOptions {
   cpuProfile: boolean;
   videoUrl: string | null;
   stagedUploadGuard: boolean;
+  decodedSources: boolean;
   cullingGuard: boolean;
   outputSizeVisual: boolean;
   screenSizedContinuous: boolean;
@@ -207,7 +208,10 @@ async function main(): Promise<void> {
         // The resample lands on a different surface offset when staged, which rounds a few
         // channel values one step apart; anything larger is a wrong region or stale pixels.
         const maxDifference = (guard as { maxDifference?: number } | undefined)?.maxDifference;
-        if (maxDifference === undefined || maxDifference > 1) process.exitCode = 1;
+        // Decoded images shrink on the CPU, where an image's place on the surface can round a
+        // few samples to the next weight.
+        const limit = options.decodedSources ? 4 : 1;
+        if (maxDifference === undefined || maxDifference > limit) process.exitCode = 1;
         return;
       }
       if (options.cpuProfile) {
@@ -275,6 +279,7 @@ async function parseOptions(argv: string[]): Promise<CliOptions> {
     cpuProfile: process.env.BENCH_CPU_PROFILE === "1",
     videoUrl: process.env.BENCH_VIDEO_URL ?? null,
     stagedUploadGuard: false,
+    decodedSources: false,
     cullingGuard: false,
     outputSizeVisual: false,
     screenSizedContinuous: false,
@@ -315,6 +320,8 @@ async function parseOptions(argv: string[]): Promise<CliOptions> {
       options.outputSizeVisual = true;
     } else if (arg === "--screen-sized-continuous") {
       options.screenSizedContinuous = true;
+    } else if (arg === "--decoded-sources") {
+      options.decodedSources = true;
     } else if (arg === "--video-url") {
       options.videoUrl = readArgValue(argv, ++index, arg);
     } else if (arg === "--cpu-profile") {
@@ -390,6 +397,7 @@ function createBenchPageUrl(options: CliOptions): string {
   const pageUrl = options.url ?? `http://${HOST}:${options.port}/bench/render.html`;
   const url = new URL(pageUrl);
   if (options.disableImmediates) url.searchParams.set("shaderImmediates", "0");
+  if (options.decodedSources) url.searchParams.set("sources", "decoded");
   if (options.videoUrl) url.searchParams.set("videoUrl", options.videoUrl);
   if (options.screenSizedContinuous) url.searchParams.set("screenSizedContinuous", "1");
   return url.toString();
@@ -427,6 +435,8 @@ function startChrome(
     "--enable-unsafe-webgpu",
     "--enable-features=WebGPUDeveloperFeatures",
     "--window-size=1920,1080",
+    // Linux needs flags of its own for WebGPU. Chrome obeys the last of a repeated switch.
+    ...(process.env.BENCH_CHROME_ARGS?.split(" ").filter(Boolean) ?? []),
     "about:blank",
   ];
   if (headless) args.unshift("--headless=new");

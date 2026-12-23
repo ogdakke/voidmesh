@@ -8,6 +8,13 @@
  */
 
 /**
+ * Colors are looked up by cell, a cube of nearby ones, and each cell lists the few palette colors
+ * worth comparing. The result is the same as comparing them all.
+ */
+const CELL_SHIFT = 4;
+const CELLS_PER_AXIS = 256 >> CELL_SHIFT;
+
+/**
  * Apply Floyd-Steinberg dithering to RGBA pixel data in-place.
  * After dithering, each pixel's RGB channels are snapped to the nearest palette color.
  *
@@ -22,6 +29,7 @@ export function floydSteinbergDither(
   height: number,
   palette: [number, number, number][],
 ): void {
+  const cells: (Int32Array | undefined)[] = Array.from({ length: CELLS_PER_AXIS ** 3 });
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const i = (y * width + x) * 4;
@@ -30,8 +38,16 @@ export function floydSteinbergDither(
       const oldG = rgba[i + 1]!;
       const oldB = rgba[i + 2]!;
 
-      // Find nearest palette color
-      const [newR, newG, newB] = nearestColor(oldR, oldG, oldB, palette);
+      const cellR = oldR >> CELL_SHIFT;
+      const cellG = oldG >> CELL_SHIFT;
+      const cellB = oldB >> CELL_SHIFT;
+      const cell = (cellR * CELLS_PER_AXIS + cellG) * CELLS_PER_AXIS + cellB;
+      const candidates = (cells[cell] ??= findCandidates([cellR, cellG, cellB], palette));
+
+      const nearest = findNearest(candidates, oldR, oldG, oldB);
+      const newR = candidates[nearest]!;
+      const newG = candidates[nearest + 1]!;
+      const newB = candidates[nearest + 2]!;
 
       rgba[i] = newR;
       rgba[i + 1] = newG;
@@ -68,27 +84,48 @@ function diffuse(
   rgba[i + 2] = clamp(rgba[i + 2]! + errB * factor);
 }
 
-function nearestColor(
-  r: number,
-  g: number,
-  b: number,
-  palette: [number, number, number][],
-): [number, number, number] {
+/** Offset of the first of the closest colors in a flat list of them. */
+function findNearest(colors: Int32Array, r: number, g: number, b: number): number {
   let minDist = Infinity;
-  let best = palette[0]!;
-  for (const color of palette) {
-    const dr = r - color[0];
-    const dg = g - color[1];
-    const db = b - color[2];
+  let nearest = 0;
+  for (let i = 0; i < colors.length; i += 3) {
+    const dr = r - colors[i]!;
+    const dg = g - colors[i + 1]!;
+    const db = b - colors[i + 2]!;
     const dist = dr * dr + dg * dg + db * db;
     if (dist < minDist) {
       minDist = dist;
-      best = color;
+      nearest = i;
     }
   }
-  return best;
+  return nearest;
+}
+
+/**
+ * The palette colors that can be the closest to some color in a cell, flat and in palette order.
+ * One can't be if even its closest point in the cell is farther than another's farthest point.
+ */
+function findCandidates(
+  cell: readonly [number, number, number],
+  palette: readonly [number, number, number][],
+): Int32Array {
+  let bound = Infinity;
+  const closest = palette.map((color) => {
+    let min = 0;
+    let max = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      const low = (cell[axis]! << CELL_SHIFT) - color[axis]!;
+      const high = low + (1 << CELL_SHIFT) - 1;
+      const outside = Math.max(low, -high, 0);
+      min += outside * outside;
+      max += Math.max(low * low, high * high);
+    }
+    bound = Math.min(bound, max);
+    return min;
+  });
+  return Int32Array.from(palette.filter((_, index) => closest[index]! <= bound).flat());
 }
 
 function clamp(value: number): number {
-  return value < 0 ? 0 : value > 255 ? 255 : Math.round(value);
+  return value < 0 ? 0 : value > 255 ? 255 : Math.trunc(value + 0.5);
 }

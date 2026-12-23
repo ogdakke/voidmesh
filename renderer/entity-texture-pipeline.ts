@@ -67,12 +67,24 @@ interface StagedSourceUpload {
 }
 
 interface SourceUploadStage {
+  readonly alpha: boolean;
+  /**
+   * Whether the sources are decoded files, whose pixels are in memory: shrinking them there
+   * beats sending each whole image to the GPU. For sources rasterized on a canvas, which may
+   * live on the GPU, it is the other way around.
+   */
+  readonly decoded: boolean;
   surface: GifResizeSurface | null;
-  pending: StagedSourceUpload[];
+  /** What the surface is copied into, once a batch. */
+  texture: GPUTexture | null;
+  lastUsedFrame: number;
+  readonly pending: StagedSourceUpload[];
 }
 
 /** Largest tier side that is staged; larger tiers are few per frame and upload directly. */
-const STAGED_UPLOAD_MAX_SIDE = 512;
+const STAGED_UPLOAD_MAX_SIDE = 1024;
+/** Frames without uploads after which a stage gives its memory back. */
+const STAGE_IDLE_FRAMES = 120;
 /** Staging surface side limit (16 MiB); a batch that outgrows it flushes in parts. */
 const STAGE_MAX_SIDE = 2048;
 
@@ -130,8 +142,9 @@ export class EntityTexturePipeline {
   #entityContentRevisions = new Map<string, number>();
   #gifResizeSurfaces = new Map<string, GifResizeSurface>();
   #stagingSourceUploads = false;
-  readonly #opaqueStage: SourceUploadStage = { surface: null, pending: [] };
-  readonly #alphaStage: SourceUploadStage = { surface: null, pending: [] };
+  readonly #opaqueStage = createUploadStage({ alpha: false, decoded: true });
+  readonly #alphaStage = createUploadStage({ alpha: true, decoded: true });
+  readonly #rasterizedStage = createUploadStage({ alpha: true, decoded: false });
   #renderEntityView: EffectRenderEntity | null = null;
   #sourceBytes = 0;
   #processedBytes = 0;
@@ -665,6 +678,9 @@ export class EntityTexturePipeline {
     this.flushSourceUploads();
     this.#runtime.endFrame();
     this.#evictToBudget();
+    for (const stage of this.#uploadStages) {
+      if (this.#currentFrame - stage.lastUsedFrame > STAGE_IDLE_FRAMES) releaseUploadStage(stage);
+    }
     this.#currentFrame++;
   }
 
@@ -734,12 +750,9 @@ export class EntityTexturePipeline {
       canvas.height = 1;
     }
     this.#gifResizeSurfaces.clear();
-    for (const stage of [this.#opaqueStage, this.#alphaStage]) {
+    for (const stage of this.#uploadStages) {
       stage.pending.length = 0;
-      if (!stage.surface) continue;
-      stage.surface.canvas.width = 1;
-      stage.surface.canvas.height = 1;
-      stage.surface = null;
+      releaseUploadStage(stage);
     }
     this.#entityContentRevisions.clear();
 
@@ -763,8 +776,7 @@ export class EntityTexturePipeline {
         width <= STAGED_UPLOAD_MAX_SIDE &&
         height <= STAGED_UPLOAD_MAX_SIDE
       ) {
-        const alpha = getSourceAlphaMode(entity) !== "none";
-        (alpha ? this.#alphaStage : this.#opaqueStage).pending.push({
+        this.#getUploadStage(entity).pending.push({
           source,
           texture,
           width,
@@ -778,7 +790,7 @@ export class EntityTexturePipeline {
       const surface =
         entity.mediaSource.type === MediaType.gif
           ? this.#getGifResizeSurface(entity.id, width, height)
-          : createResizeSurface(width, height, getSourceAlphaMode(entity) !== "none");
+          : createResizeSurface(width, height, this.#getUploadStage(entity));
       surface.context.drawImage(source, 0, 0, width, height);
       source = surface.canvas;
     }
@@ -796,17 +808,26 @@ export class EntityTexturePipeline {
    */
   flushSourceUploads(): void {
     this.#stagingSourceUploads = false;
-    this.#flushStage(this.#opaqueStage, false);
-    this.#flushStage(this.#alphaStage, true);
+    for (const stage of this.#uploadStages) this.#flushStage(stage);
+  }
+
+  get #uploadStages(): readonly SourceUploadStage[] {
+    return [this.#opaqueStage, this.#alphaStage, this.#rasterizedStage];
+  }
+
+  #getUploadStage(entity: ShaderCanvasEntity): SourceUploadStage {
+    if (entity.mediaSource.type !== MediaType.image) return this.#rasterizedStage;
+    return getSourceAlphaMode(entity) === "none" ? this.#opaqueStage : this.#alphaStage;
   }
 
   /**
    * Shelf-pack the pending sources into one surface, draw them all, then copy each region
-   * out. A canvas is flushed and snapshotted when it is copied from, so one surface per
-   * upload pays that once per texture; staging pays it once per batch.
+   * out. Every copy from a canvas snapshots all of it, however small the region, so the
+   * surface is copied once, into a texture the regions are then copied from on the GPU.
    */
-  #flushStage(stage: SourceUploadStage, alpha: boolean): void {
-    const { pending } = stage;
+  #flushStage(stage: SourceUploadStage): void {
+    const { alpha, pending } = stage;
+    if (pending.length > 0) stage.lastUsedFrame = this.#currentFrame;
     let start = 0;
     while (start < pending.length) {
       let end = start;
@@ -830,7 +851,7 @@ export class EntityTexturePipeline {
       }
       const usedHeight = y + rowHeight;
 
-      stage.surface ??= createResizeSurface(usedWidth, usedHeight, alpha);
+      stage.surface ??= createResizeSurface(usedWidth, usedHeight, stage);
       const { canvas, context } = stage.surface;
       if (canvas.width < usedWidth || canvas.height < usedHeight) {
         // Resizing clears the surface.
@@ -843,23 +864,60 @@ export class EntityTexturePipeline {
         const item = pending[index]!;
         context.drawImage(item.source, item.x, item.y, item.width, item.height);
       }
-      for (let index = start; index < end; index++) {
-        const item = pending[index]!;
+      if (end - start === 1) {
+        const item = pending[start]!;
         this.#device.queue.copyExternalImageToTexture(
           { source: canvas, origin: [item.x, item.y] },
           { texture: item.texture, colorSpace: this.#colorConfig.textureColorSpace },
           [item.width, item.height],
         );
+      } else {
+        this.#copyStage(stage, canvas, pending.slice(start, end), usedWidth, usedHeight);
       }
       start = end;
     }
     pending.length = 0;
   }
 
+  #copyStage(
+    stage: SourceUploadStage,
+    canvas: OffscreenCanvas,
+    items: readonly StagedSourceUpload[],
+    width: number,
+    height: number,
+  ): void {
+    if (!stage.texture || stage.texture.width < width || stage.texture.height < height) {
+      const previous = stage.texture;
+      stage.texture = this.#device.createTexture({
+        label: "Source upload stage",
+        size: [Math.max(width, previous?.width ?? 0), Math.max(height, previous?.height ?? 0)],
+        format: "rgba8unorm",
+        usage:
+          GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      previous?.destroy();
+    }
+    const { texture } = stage;
+    this.#device.queue.copyExternalImageToTexture(
+      { source: canvas },
+      { texture, colorSpace: this.#colorConfig.textureColorSpace },
+      [width, height],
+    );
+    const encoder = this.#device.createCommandEncoder({ label: "Source upload stage" });
+    for (const item of items) {
+      encoder.copyTextureToTexture(
+        { texture, origin: [item.x, item.y] },
+        { texture: item.texture },
+        [item.width, item.height],
+      );
+    }
+    this.#device.queue.submit([encoder.finish()]);
+  }
+
   #getGifResizeSurface(entityId: string, width: number, height: number): GifResizeSurface {
     let surface = this.#gifResizeSurfaces.get(entityId);
     if (!surface) {
-      surface = createResizeSurface(width, height, true);
+      surface = createResizeSurface(width, height, { alpha: true, decoded: false });
       this.#gifResizeSurfaces.set(entityId, surface);
       return surface;
     }
@@ -1137,9 +1195,28 @@ export class EntityTexturePipeline {
   }
 }
 
-function createResizeSurface(width: number, height: number, alpha: boolean): GifResizeSurface {
+function createUploadStage(
+  options: Pick<SourceUploadStage, "alpha" | "decoded">,
+): SourceUploadStage {
+  return { ...options, surface: null, texture: null, lastUsedFrame: 0, pending: [] };
+}
+
+function releaseUploadStage(stage: SourceUploadStage): void {
+  stage.texture?.destroy();
+  stage.texture = null;
+  if (!stage.surface) return;
+  stage.surface.canvas.width = 1;
+  stage.surface.canvas.height = 1;
+  stage.surface = null;
+}
+
+function createResizeSurface(
+  width: number,
+  height: number,
+  { alpha, decoded }: Pick<SourceUploadStage, "alpha" | "decoded">,
+): GifResizeSurface {
   const canvas = new OffscreenCanvas(width, height);
-  const context = canvas.getContext("2d", { alpha });
+  const context = canvas.getContext("2d", { alpha, willReadFrequently: decoded });
   if (!context) throw new Error("Could not create static-image LOD resize context");
   return { canvas, context };
 }
