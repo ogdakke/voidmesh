@@ -21,6 +21,7 @@ import {
 import type { RenderState } from "#engine";
 import { createImageAsset, releaseImageAsset } from "#lib/media-assets.ts";
 import { EntitySpatialIndex } from "#lib/entity-spatial-index.ts";
+import { BloodRenderer, type BenchResourceStats } from "./blood-renderer.ts";
 import {
   createBatchedBenchResources,
   disposeBenchEntities,
@@ -79,13 +80,15 @@ interface BenchScenario {
   wlurOverlay?: boolean | undefined;
   /** Sources that cannot carry alpha (JPEG), so the renderer knows they hide what is under them. */
   opaqueSource?: boolean | undefined;
+  /** Cuts a hole and a soft edge out of the synthetic images. */
+  cutoutSource?: boolean | undefined;
   /** Fixed viewport in place of the default one at the origin. */
   viewport?: Viewport | undefined;
   /** Zoom from `min` to `max` and back over each sample, about the canvas centre. */
   zoomRoundTrip?: { min: number; max: number } | undefined;
 }
 
-type BenchResourceStats = ReturnType<InfiniteCanvasRenderer["getResourceStats"]>;
+type BenchRenderer = InfiniteCanvasRenderer | BloodRenderer;
 
 interface BenchActivityMetrics {
   renderedEntities: number;
@@ -233,6 +236,18 @@ interface BenchMetadata {
   };
 }
 
+type CapturedLook = Pick<
+  BenchScenario,
+  | "entityCount"
+  | "sourceSize"
+  | "shaderType"
+  | "params"
+  | "frames"
+  | "viewport"
+  | "opaqueSource"
+  | "cutoutSource"
+> & { selected?: boolean | undefined };
+
 interface BenchEntitySet {
   entities: ShaderCanvasEntity[];
   selectedEntityIds?: ReadonlySet<string> | undefined;
@@ -262,6 +277,7 @@ declare global {
     __collectVoidmeshRenderBenchMetadata?: () => Promise<BenchMetadata>;
     __validateVoidmeshStagedSourceUploads?: typeof validateStagedSourceUploads;
     __validateVoidmeshContinuousCulling?: typeof validateContinuousCulling;
+    __captureVoidmeshLook?: typeof captureLook;
     __compareVoidmeshContinuousOutputSizing?: typeof compareContinuousOutputSizing;
   }
 }
@@ -691,7 +707,7 @@ const resultsEl = queryRequired<HTMLPreElement>("#results");
 canvas.style.width = `${CANVAS_WIDTH}px`;
 canvas.style.height = `${CANVAS_HEIGHT}px`;
 
-let renderer: InfiniteCanvasRenderer | null = null;
+let renderer: BenchRenderer | null = null;
 const gpuErrors: string[] = [];
 
 function writeResults(value: string): void {
@@ -714,15 +730,34 @@ function queryRequired<T extends Element>(selector: string): T {
   return element;
 }
 
-async function getRenderer(): Promise<InfiniteCanvasRenderer> {
+/** The renderer the scenarios run on: `?renderer=blood` swaps in the Blood port. */
+async function getRenderer(): Promise<BenchRenderer> {
   if (renderer) return renderer;
-  renderer = new InfiniteCanvasRenderer(canvas);
+  const search = new URLSearchParams(window.location.search);
+  renderer =
+    search.get("renderer") === "blood"
+      ? new BloodRenderer(canvas, {
+          coldPerFrame: Number(
+            search.get("coldPerFrame") ?? config.rendering.coldLodTransitionsPerFrame,
+          ),
+          outputFormat: search.get("outputFormat") === "rgba16float" ? "rgba16float" : "rgba8unorm",
+        })
+      : new InfiniteCanvasRenderer(canvas);
   await renderer.initialize();
   renderer.device?.addEventListener("uncapturederror", (event) => {
     const gpuError = (event as GPUUncapturedErrorEvent).error;
     gpuErrors.push(`${gpuError.constructor.name}: ${gpuError.message}`);
   });
   return renderer;
+}
+
+/** For the guards of the app renderer's own internals. */
+async function getAppRenderer(): Promise<InfiniteCanvasRenderer> {
+  const current = await getRenderer();
+  if (!(current instanceof InfiniteCanvasRenderer)) {
+    throw new Error("This guard checks the app's renderer: run it without ?renderer=");
+  }
+  return current;
 }
 
 async function collectBenchMetadata(): Promise<BenchMetadata> {
@@ -791,7 +826,11 @@ function serializeLimits(limits: GPUSupportedLimits): Record<string, number> {
   );
 }
 
-async function createSyntheticBitmap(size: Size, seed: number): Promise<ImageBitmap> {
+async function createSyntheticBitmap(
+  size: Size,
+  seed: number,
+  cutout = false,
+): Promise<ImageBitmap> {
   const offscreen = new OffscreenCanvas(size.width, size.height);
   const ctx = offscreen.getContext("2d", { alpha: true });
   if (!ctx) throw new Error("Could not create synthetic image context");
@@ -824,6 +863,23 @@ async function createSyntheticBitmap(size: Size, seed: number): Promise<ImageBit
     ctx.rotate(-Math.PI / 9);
     ctx.fillRect(0, 0, stripeWidth, size.height * 2);
     ctx.restore();
+  }
+
+  if (cutout) {
+    const { width, height } = size;
+    const hole = ctx.createRadialGradient(
+      width / 2,
+      height / 2,
+      0,
+      width / 2,
+      height / 2,
+      width / 3,
+    );
+    hole.addColorStop(0.5, "rgb(0 0 0 / 1)");
+    hole.addColorStop(1, "rgb(0 0 0 / 0)");
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = hole;
+    ctx.fillRect(0, 0, width, height);
   }
 
   return createImageBitmap(offscreen);
@@ -1033,7 +1089,8 @@ async function createEntities(scenario: BenchScenario): Promise<BenchEntitySet> 
   const assets = await createSyntheticImageAssets({
     count,
     blobType: scenario.opaqueSource ? "image/jpeg" : "image/png",
-    createBitmap: (index) => createSyntheticBitmap(scenario.sourceSize, index + 1),
+    createBitmap: (index) =>
+      createSyntheticBitmap(scenario.sourceSize, index + 1, scenario.cutoutSource),
   });
   const ownedAssets = [...assets];
   const entities: ShaderCanvasEntity[] = [];
@@ -1572,7 +1629,7 @@ function createRenderState(
 }
 
 async function runFrames(params: {
-  renderer: InfiniteCanvasRenderer;
+  renderer: BenchRenderer;
   entities: ShaderCanvasEntity[];
   frameCount: number;
   beforeFrame?: ((frameIndex: number) => void) | undefined;
@@ -2127,7 +2184,7 @@ export async function validateOverlapFastPaths() {
   if (!scenario) throw new Error("Overlap visual guard scenario is unavailable");
   const entitySet = await createEntities({ ...scenario, entityCount: 12 });
   try {
-    const device = (await getRenderer()).device;
+    const device = (await getAppRenderer()).device;
     if (!device) throw new Error("Overlap visual guard GPU is unavailable");
     const { runOverlapVisualGuard } = await import("./overlap-visual-guard.ts");
     return await runOverlapVisualGuard(device, entitySet.entities);
@@ -2142,7 +2199,7 @@ export async function validateOverlapFastPaths() {
  * one rounding step per channel.
  */
 export async function validateStagedSourceUploads() {
-  const renderer = await getRenderer();
+  const renderer = await getAppRenderer();
   const device = renderer.device;
   if (!device) throw new Error("Staged upload guard GPU is unavailable");
   const params = resolveBenchShaderParams({ showOriginal: true });
@@ -2279,7 +2336,7 @@ const CULLING_GUARD_TIME = 1.75;
  * different part of every entity processed, so stale texels would show at the second.
  */
 export async function validateContinuousCulling() {
-  const benchRenderer = await getRenderer();
+  const benchRenderer = await getAppRenderer();
   const device = benchRenderer.device;
   if (!device) throw new Error("Culling guard GPU is unavailable");
   const cases: Array<{ scenario: BenchScenario; viewports: Viewport[] }> = [
@@ -2385,7 +2442,7 @@ export async function validateContinuousCulling() {
  * culling this is not expected to be identical: the effect is evaluated on fewer pixels.
  */
 export async function compareContinuousOutputSizing() {
-  const benchRenderer = await getRenderer();
+  const benchRenderer = await getAppRenderer();
   const device = benchRenderer.device;
   if (!device) throw new Error("Output sizing comparison GPU is unavailable");
   const cases: Array<{ scenario: BenchScenario; viewport: Viewport }> = [
@@ -2558,7 +2615,7 @@ async function captureBlobMetrics(blob: Blob): Promise<VisualMetrics> {
 }
 
 async function captureFlowingGlassVisual(): Promise<VisualCaptureResult> {
-  const benchRenderer = await getRenderer();
+  const benchRenderer = await getAppRenderer();
   const entitySet = await createEntities(flowingGlassVisualScenario);
 
   try {
@@ -2594,6 +2651,76 @@ async function captureFlowingGlassVisual(): Promise<VisualCaptureResult> {
     } finally {
       entitySet.cleanup?.();
     }
+  }
+}
+
+/** The canvas's pixels, which are only there to copy in the task that drew them. */
+async function readCanvas(benchRenderer: BenchRenderer): Promise<Uint8ClampedArray<ArrayBuffer>> {
+  const { device } = benchRenderer;
+  const texture = canvas.getContext("webgpu")?.getCurrentTexture();
+  if (!device || !texture) throw new Error("The bench canvas has no WebGPU texture");
+  const { width, height, format } = texture;
+  const wide = format === "rgba16float";
+  const bytesPerRow = Math.ceil((width * (wide ? 8 : 4)) / 256) * 256;
+  const buffer = device.createBuffer({
+    size: bytesPerRow * height,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [width, height]);
+  device.queue.submit([encoder.finish()]);
+  await buffer.mapAsync(GPUMapMode.READ);
+  const mapped = buffer.getMappedRange();
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    const row = wide
+      ? new Float16Array(mapped, y * bytesPerRow, width * 4)
+      : new Uint8Array(mapped, y * bytesPerRow, width * 4);
+    for (let index = 0; index < row.length; index += 1) {
+      const channel =
+        format === "bgra8unorm" && index % 4 !== 3 ? (index & ~3) + 2 - (index & 3) : index;
+      pixels[y * width * 4 + index] = wide ? row[channel]! * 255 : row[channel]!;
+    }
+  }
+  buffer.destroy();
+  return pixels;
+}
+
+/**
+ * The canvas after `frames` frames of one entity set at rest, as a PNG data URL: the same call on
+ * the app's renderer and on `?renderer=blood` shows how far apart they are.
+ */
+async function captureLook(look: CapturedLook): Promise<string> {
+  const benchRenderer = await getRenderer();
+  const entitySet = await createEntities({
+    id: "captured-look",
+    label: "Captured look",
+    description: "One look at rest.",
+    kind: "multi",
+    dirtyMode: "none",
+    warmupFrames: 0,
+    samples: 1,
+    ...look,
+  });
+  try {
+    const selected = look.selected ? entitySet.entities.slice(0, 1).map(({ id }) => id) : [];
+    const state = createRenderState(entitySet.entities, true, look.viewport, new Set(selected));
+    for (let frame = 0; frame < look.frames; frame += 1) {
+      await nextAnimationFrame();
+      benchRenderer.render(state);
+    }
+    const pixels = await readCanvas(benchRenderer);
+    const copy = document.createElement("canvas");
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    const context = copy.getContext("2d");
+    if (!context) throw new Error("Could not create the capture canvas");
+    context.putImageData(new ImageData(pixels, copy.width, copy.height), 0, 0);
+    if (gpuErrors.length > 0) throw new Error(gpuErrors.join("\n"));
+    return copy.toDataURL("image/png");
+  } finally {
+    for (const entity of entitySet.entities) benchRenderer.removeEntityTexture(entity.id);
+    entitySet.cleanup?.();
   }
 }
 
@@ -2637,6 +2764,7 @@ window.__captureVoidmeshRenderBenchVisual = captureFlowingGlassVisual;
 window.__collectVoidmeshRenderBenchMetadata = collectBenchMetadata;
 window.__validateVoidmeshStagedSourceUploads = validateStagedSourceUploads;
 window.__validateVoidmeshContinuousCulling = validateContinuousCulling;
+window.__captureVoidmeshLook = captureLook;
 window.__compareVoidmeshContinuousOutputSizing = compareContinuousOutputSizing;
 
 const searchParams = new URLSearchParams(window.location.search);

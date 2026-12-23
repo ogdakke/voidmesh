@@ -1,0 +1,136 @@
+/// Tiles in the layers of one square texture array. A layer is cut into shelves as wide as it is;
+/// tiles sit side by side on a shelf of their height.
+namespace voidmesh
+
+pub const ATLAS_SIDE: u32 = 1024
+/// Longest side of a tile: larger textures are their own.
+pub const TILE_MAX: u32 = 512
+
+/// A tile's texels: its content's size, which its slot rounds up.
+@derive(Copy, Eq, Show)
+pub struct Tile { pub layer: u32, pub x: u32, pub y: u32, pub w: u32, pub h: u32, pub shelf: u32 }
+
+@derive(Copy)
+struct Gap { x: u32, w: u32 }
+
+struct Shelf {
+    layer: u32
+    y: u32
+    h: u32
+    /// Nothing right of this is taken.
+    used: u32
+    live: u32
+    gaps: Vec<Gap>
+}
+
+pub struct Atlas {
+    /// Layers in use, and how many there may be.
+    pub layers: u32
+    pub max_layers: u32
+    /// Where each layer's next shelf starts.
+    fill: Vec<u32>
+    shelves: Vec<Shelf>
+    pub live: u32
+}
+
+pub fn Atlas.new(max_layers: u32) -> Atlas {
+    Atlas { layers: 0, max_layers, fill: [], shelves: [], live: 0 }
+}
+
+@inline priv fn round_up(v: u32, to: u32) -> u32 { (v + to - 1) / to * to }
+
+/// A slot for `w` × `h` texels, or `.None` when every layer allowed is full.
+pub fn Atlas.alloc(mut a: Atlas, w: u32, h: u32) -> Option<Tile> {
+    let sw = round_up(w, 8)
+    let sh = round_up(h, 16)
+    if sw > ATLAS_SIDE || sh > ATLAS_SIDE { return .None }
+    for i in 0..a.shelves.len() {
+        if a.shelves[i].h != sh { continue }
+        if a.on_shelf(i, sw) is .Some(x) { return .Some(a.tile(i, x, w, h)) }
+    }
+    let layer: u64 = 0
+    while layer < a.layers.to_u64() && a.fill[layer] + sh > ATLAS_SIDE { layer += 1 }
+    if layer == a.layers.to_u64() {
+        // An emptied shelf at least as tall serves before a new layer does.
+        for i in 0..a.shelves.len() {
+            if a.shelves[i].live == 0 && a.shelves[i].h > sh && a.shelves[i].h <= sh * 2 {
+                a.shelves[i].used = sw
+                return .Some(a.tile(i, 0, w, h))
+            }
+        }
+        if a.layers == a.max_layers { return .None }
+        a.layers += 1
+        a.fill.push(0)
+    }
+    // A cleared layer's shelves (`h` 0) are taken over first: tiles hold shelves by index.
+    let at: u64 = 0
+    while at < a.shelves.len() && a.shelves[at].h != 0 { at += 1 }
+    let shelf = Shelf { layer: layer.to_u32(), y: a.fill[layer], h: sh, used: sw, live: 0, gaps: [] }
+    if at == a.shelves.len() { a.shelves.push(move shelf) } else { a.shelves[at] = move shelf }
+    a.fill[layer] += sh
+    .Some(a.tile(at, 0, w, h))
+}
+
+priv fn drop_gap(mut gaps: Vec<Gap>, g: u64) {
+    let last = gaps.len() - 1
+    gaps[g] = gaps[last]
+    gaps.truncate(last)
+}
+
+priv fn Atlas.on_shelf(mut a: Atlas, i: u64, w: u32) -> Option<u32> {
+    for g in 0..a.shelves[i].gaps.len() {
+        let gap = a.shelves[i].gaps[g]
+        if gap.w < w { continue }
+        if gap.w == w {
+            drop_gap(mut a.shelves[i].gaps, g)
+        } else {
+            a.shelves[i].gaps[g] = Gap { x: gap.x + w, w: gap.w - w }
+        }
+        return .Some(gap.x)
+    }
+    let x = a.shelves[i].used
+    if x + w > ATLAS_SIDE { return .None }
+    a.shelves[i].used = x + w
+    .Some(x)
+}
+
+priv fn Atlas.tile(mut a: Atlas, i: u64, x: u32, w: u32, h: u32) -> Tile {
+    a.shelves[i].live += 1
+    a.live += 1
+    Tile { layer: a.shelves[i].layer, x, y: a.shelves[i].y, w, h, shelf: i.to_u32() }
+}
+
+/// Give an empty layer back its whole height, for shelves of any.
+priv fn Atlas.clear_layer(mut a: Atlas, layer: u32) {
+    for s in a.shelves { if s.layer == layer && s.live > 0 { return } }
+    for i in 0..a.shelves.len() { if a.shelves[i].layer == layer { a.shelves[i].h = 0 } }
+    a.fill[layer.to_u64()] = 0
+}
+
+pub fn Atlas.free(mut a: Atlas, t: Tile) {
+    let i = t.shelf.to_u64()
+    a.live -= 1
+    a.shelves[i].live -= 1
+    if a.shelves[i].live == 0 {
+        a.shelves[i].used = 0
+        a.shelves[i].gaps.clear()
+        a.clear_layer(t.layer)
+        return
+    }
+    let gap = Gap { x: t.x, w: round_up(t.w, 8) }
+    // Join the gap it touches on either side, so freed neighbours serve a wider tile.
+    let g: u64 = 0
+    while g < a.shelves[i].gaps.len() {
+        let o = a.shelves[i].gaps[g]
+        if o.x + o.w == gap.x {
+            gap = Gap { x: o.x, w: o.w + gap.w }
+            drop_gap(mut a.shelves[i].gaps, g)
+        } else if gap.x + gap.w == o.x {
+            gap = Gap { x: gap.x, w: gap.w + o.w }
+            drop_gap(mut a.shelves[i].gaps, g)
+        } else {
+            g += 1
+        }
+    }
+    a.shelves[i].gaps.push(gap)
+}

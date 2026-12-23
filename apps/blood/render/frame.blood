@@ -1,0 +1,98 @@
+/// What a frame asks of the GPU, as words the host reads in order (`web/host.ts`).
+///
+/// A texture is a number of ours; 0 is the atlas. A pass's source can also be a video, as its
+/// asset's number with `VIDEO` set, which the host imports afresh each frame.
+namespace voidmesh
+
+/// `id, w, h, kind`: make a texture. Kinds: `SCRATCH`, `OUTPUT`, `SOURCE`.
+pub const OP_TEXTURE: u32 = 1
+/// `id`: nothing after this frame reads it.
+pub const OP_DROP: u32 = 2
+/// `layers`: grow the atlas, keeping what it holds.
+pub const OP_GROW: u32 = 3
+/// `asset, texture, layer, x, y, w, h`: draw an asset's picture there, resized.
+pub const OP_UPLOAD: u32 = 4
+/// `texture, layer, clear`: start a pass into it.
+pub const OP_BEGIN: u32 = 5
+/// `pipe, variant, source, aux, uniforms, x, y, w, h`: one full draw into that region.
+pub const OP_DRAW: u32 = 6
+pub const OP_END: u32 = 7
+/// Start the canvas's own pass and draw its grid.
+pub const OP_CANVAS: u32 = 8
+/// `first, count`: instances showing atlas tiles.
+pub const OP_TILES: u32 = 9
+/// `instance, source`: one showing a texture of its own, or a video.
+pub const OP_OWN: u32 = 10
+
+pub const SCRATCH: u32 = 0
+pub const OUTPUT: u32 = 1
+pub const SOURCE: u32 = 2
+
+pub const VIDEO: u32 = 0x8000_0000
+/// No auxiliary texture; `GLYPHS` is the ASCII glyph sheet.
+pub const NO_AUX: u32 = 0
+pub const GLYPHS: u32 = 0xffff_ffff
+
+pub const PIPE_ADJUST: u32 = 0
+pub const PIPE_DOWN: u32 = 1
+pub const PIPE_UP: u32 = 2
+pub const PIPE_GLOW_DOWN: u32 = 3
+/// Its variant is the effect and its kind: `effect * 8 + kind`.
+pub const PIPE_EFFECT: u32 = 4
+pub const PIPE_POST: u32 = 5
+/// Adds to what its target holds.
+pub const PIPE_GLOW_UP: u32 = 6
+pub const PIPE_MIX: u32 = 7
+
+/// Words a draw's uniforms take: 512 bytes, a multiple of WebGPU's offset alignment.
+pub const BLOCK: u64 = 128
+
+pub struct Frame {
+    pub ops: Vec<u32>
+    pub uniforms: Vec<u32>
+    /// Textures made, grown and filled, which every pass comes after; and dropped, after them all.
+    setup: Vec<u32>
+    drops: Vec<u32>
+    passes: Vec<u32>
+}
+
+pub fn Frame.new() -> Frame { Frame { ops: [], uniforms: [], setup: [], drops: [], passes: [] } }
+
+pub fn Frame.clear(mut f: Frame) {
+    f.ops.clear()
+    f.uniforms.clear()
+}
+
+/// Put what was asked for in the order the host has to do it.
+pub fn Frame.finish(mut f: Frame) {
+    f.ops.append_copy(f.setup)
+    f.ops.append_copy(f.passes)
+    f.ops.append_copy(f.drops)
+    f.setup.clear()
+    f.passes.clear()
+    f.drops.clear()
+}
+
+pub fn Frame.op(mut f: Frame, code: u32, args: [u32]) {
+    match code {
+        OP_TEXTURE | OP_GROW | OP_UPLOAD => {
+            f.setup.push(code)
+            for w in args { f.setup.push(w) }
+        }
+        OP_DROP => {
+            f.drops.push(code)
+            for w in args { f.drops.push(w) }
+        }
+        _ => {
+            f.passes.push(code)
+            for w in args { f.passes.push(w) }
+        }
+    }
+}
+
+/// Keep a draw's uniforms; which block they are.
+pub fn Frame.block(mut f: Frame, u: [u32; 128]) -> u32 {
+    let at = f.uniforms.len() / BLOCK
+    for w in u { f.uniforms.push(w) }
+    at.to_u32()
+}

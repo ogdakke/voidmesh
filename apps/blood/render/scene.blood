@@ -1,0 +1,827 @@
+/// The canvas's entities on the GPU, planned a frame at a time.
+///
+/// - **Instances**, one an entity in z order: rebuilt only where the store changed and drawn
+///   instanced, so pan and zoom upload the camera alone.
+/// - **Materials**: what an entity shows, an asset under a look. Entities showing the same share
+///   one, processed once at the size its largest visible instance needs, into an atlas tile or,
+///   past `TILE_MAX`, a texture of its own.
+/// - **Visibility** by the store's runs, each with the materials in it; the vertex shader culls
+///   the rest.
+/// - **Budgets**: new materials and size changes are processed a few a frame, size changes once
+///   the zoom rests, and what hasn't shown for longest goes first when memory runs out.
+namespace voidmesh
+
+/// An asset can't have transparent pixels.
+pub const ASSET_OPAQUE: u32 = 1
+pub const ASSET_VIDEO: u32 = 2
+
+pub struct Asset {
+    pub size: Size
+    pub flags: u32
+    /// Counts its pictures: a video's or an animation's frames.
+    pub rev: u32 = 0
+    pub live: bool = true
+}
+
+/// As the world shader reads it.
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct Inst {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub mat: u32
+    /// Bit 0: selected.
+    pub flags: u32
+    pub pad0: u32
+    pub pad1: u32
+}
+
+/// What an instance has to draw.
+const SHOW_NOTHING: u32 = 0
+const SHOW_TILE: u32 = 1
+const SHOW_OWN: u32 = 2
+const SHOW_VIDEO: u32 = 3
+
+/// A material as the world shader reads it.
+@repr(C, nopad) @derive(Copy, Eq)
+pub struct GpuMat {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub layer: u32
+    pub state: u32
+    /// Bit 0: straight alpha (an original, as uploaded).
+    pub flags: u32
+    pub pad0: u32
+}
+
+const NO_GPU: GpuMat = GpuMat { x: 0.0, y: 0.0, w: 0.0, h: 0.0, layer: 0, state: 0, flags: 0, pad0: 0 }
+
+struct Material {
+    asset: u32
+    look: u32
+    refs: u32
+    tile: Option<Tile> = .None
+    /// A texture of its own, or 0.
+    own: u32 = 0
+    size: Size = Size { w: 0, h: 0 }
+    /// What `tile` or `own` was processed from.
+    rev: u32 = 0
+    time: f32 = 0.0
+    /// The frame it last showed in, and the longest world side it showed at then.
+    seen: u64 = 0
+    want: f32 = 0.0
+    gpu: GpuMat = NO_GPU
+}
+
+/// A material in a run, and the longest world side it has there.
+@derive(Copy)
+struct Use { mat: u32, side: f32 }
+
+struct Texture { id: u32, size: Size, kind: u32, used: u64 }
+
+struct Source { key: u64, size: Size, id: u32, rev: u32, used: u64 }
+
+/// Where a material's result goes.
+@derive(Copy)
+struct Dest { texture: u32, layer: u32, x: u32, y: u32, size: Size }
+
+@derive(Copy)
+struct Job { source: u32, block: u32, variant: u32, dest: Dest }
+
+pub struct Budgets {
+    /// Materials first processed in a frame, and size changes.
+    pub cold: u32 = 16
+    pub resize: u32 = 4
+    /// Pixels of both; the first always goes.
+    pub pixels: u64 = 2097152
+    /// Bytes of the materials' own textures and sources.
+    pub bytes: u64 = 268435456
+}
+
+@derive(Copy)
+pub struct Stats {
+    /// Materials in view, and the instances of the runs drawn.
+    pub visible: u32 = 0
+    pub instances: u32 = 0
+    pub materials: u32 = 0
+    pub processed: u32 = 0
+    pub uploads: u32 = 0
+    /// Visible materials with nothing to show yet, and those waiting for another size.
+    pub unready: u32 = 0
+    pub waiting: u32 = 0
+    pub evicted: u32 = 0
+    pub draws: u32 = 0
+}
+
+pub struct Scene {
+    pub canvas: Size = Size { w: 1, h: 1 }
+    pub budgets: Budgets = Budgets {}
+    /// Continuous effects render at their size on screen rather than their source's.
+    pub screen_sized: bool = true
+    pub assets: Vec<Asset>
+    pub insts: Vec<Inst>
+    pub mats: Vec<GpuMat>
+    /// Slots of `insts` and `mats` changed since the host last copied them.
+    pub inst_dirty: Span = Span { from: 0, to: 0 }
+    pub mat_dirty: Span = Span { from: 0, to: 0 }
+    pub frame: Frame
+    pub stats: Stats = Stats {}
+    /// More to do without any input: a budget ran out, a size change waits, or an effect moves.
+    pub busy: bool = false
+    pub texture_bytes: u64 = 0
+    pub atlas_layers: u32 = 0
+    pub atlas: Atlas
+    priv materials: Vec<Material>
+    priv free_mats: Vec<u32>
+    priv mat_index: Map<u64, u32>
+    priv uses: Vec<Vec<Use>>
+    priv visible: Vec<u32>
+    /// Runs in view, as indices.
+    priv shown: Vec<u32>
+    priv sources: Vec<Source>
+    priv scratch: Vec<Texture>
+    /// Passes that go straight into a tile, run together a layer at a time.
+    priv jobs: Vec<Job>
+    priv next_texture: u32 = 1
+    priv now: u64 = 0
+    priv last_zoom: f32 = 0.0
+    priv still: u32 = 0
+}
+
+pub fn Scene.new() -> Scene {
+    Scene {
+        assets: [], insts: [], mats: [], frame: Frame.new(), atlas: Atlas.new(96)
+        materials: [], free_mats: [], mat_index: Map.new(), uses: [], visible: [], shown: [], sources: [], scratch: [], jobs: []
+    }
+}
+
+// ---------------------------------------------------------------- assets
+
+pub fn Scene.add_asset(mut s: Scene, size: Size, flags: u32) -> u32 {
+    s.assets.push(Asset { size, flags })
+    (s.assets.len() - 1).to_u32()
+}
+
+/// Its picture changed: what shows it is processed again.
+pub fn Scene.touch_asset(mut s: Scene, id: u32) { s.assets[id.to_u64()].rev += 1 }
+
+// ---------------------------------------------------------------- instances and materials
+
+@inline priv fn grow(a: Span, from: u64, to: u64) -> Span {
+    if a.from == a.to { return Span { from, to } }
+    Span { from: std.num.min(a.from, from), to: std.num.max(a.to, to) }
+}
+
+@inline priv fn material_key(asset: u32, look: u32) -> u64 { (asset.to_u64() << 32) | look.to_u64() }
+
+priv fn Scene.retain(mut s: Scene, asset: u32, look: u32) -> u32 {
+    let key = material_key(asset, look)
+    if s.mat_index.lookup(key) is .Some(m) {
+        s.materials[m.to_u64()].refs += 1
+        return m
+    }
+    let made = Material { asset, look, refs: 1 }
+    let m = match s.free_mats.try_pop() {
+        .Some(m) => {
+            s.materials[m.to_u64()] = made
+            m
+        }
+        .None => {
+            s.materials.push(made)
+            s.mats.push(NO_GPU)
+            (s.materials.len() - 1).to_u32()
+        }
+    }
+    s.mat_index.insert(key, m)
+    s.show(m, NO_GPU)
+    m
+}
+
+priv fn Scene.release(mut s: Scene, m: u32) {
+    let i = m.to_u64()
+    s.materials[i].refs -= 1
+    if s.materials[i].refs > 0 { return }
+    s.drop_result(m)
+    let _ = s.mat_index.remove(material_key(s.materials[i].asset, s.materials[i].look))
+    s.free_mats.push(m)
+}
+
+priv fn Scene.show(mut s: Scene, m: u32, g: GpuMat) {
+    let i = m.to_u64()
+    s.materials[i].gpu = g
+    s.mats[i] = g
+    s.mat_dirty = grow(s.mat_dirty, i, i + 1)
+}
+
+/// Give up a material's tile or texture.
+priv fn Scene.drop_result(mut s: Scene, m: u32) {
+    let i = m.to_u64()
+    if s.materials[i].tile is .Some(t) {
+        s.atlas.free(t)
+        s.materials[i].tile = .None
+    }
+    if s.materials[i].own != 0 {
+        s.frame.op(OP_DROP, [s.materials[i].own])
+        s.texture_bytes -= s.materials[i].size.pixels() * 4
+        s.materials[i].own = 0
+    }
+    s.materials[i].size = Size { w: 0, h: 0 }
+    s.show(m, NO_GPU)
+}
+
+/// Forget what was made for the entity at `slot`, so it's made again.
+pub fn Scene.forget(mut s: Scene, slot: u64) {
+    if slot < s.insts.len() { s.drop_result(s.insts[slot].mat) }
+}
+
+/// Follow what changed in the store.
+priv fn Scene.sync(mut s: Scene, mut st: Store) {
+    let n = st.entities.len()
+    let d = st.take_dirty()
+    if d.from == d.to && n == s.insts.len() { return }
+    let old = s.insts.len()
+    // The new materials are taken before the old ones go, so one both show is kept.
+    let gone: Vec<u32> = []
+    let last_key: u64 = std.u64.MAX
+    let last_mat: u32 = 0
+    for i in d.from..d.to {
+        let e = st.entities[i]
+        let key = material_key(e.asset, e.look)
+        let mat: u32 = 0
+        if key == last_key {
+            mat = last_mat
+            s.materials[mat.to_u64()].refs += 1
+        } else {
+            mat = s.retain(e.asset, e.look)
+            last_key = key
+            last_mat = mat
+        }
+        let inst = Inst { x: e.x, y: e.y, w: e.w, h: e.h, mat, flags: if st.selected[i] { 1 } else { 0 }, pad0: 0, pad1: 0 }
+        if i < s.insts.len() {
+            gone.push(s.insts[i].mat)
+            s.insts[i] = inst
+        } else {
+            s.insts.push(inst)
+        }
+    }
+    for i in n..old { gone.push(s.insts[i].mat) }
+    s.insts.truncate(n)
+    for m in gone { s.release(m) }
+    if d.from < d.to { s.inst_dirty = grow(s.inst_dirty, d.from, d.to) }
+    s.inst_dirty.to = std.num.min(s.inst_dirty.to, n)
+    s.inst_dirty.from = std.num.min(s.inst_dirty.from, s.inst_dirty.to)
+
+    let runs = st.run_count()
+    s.uses.truncate(runs)
+    while s.uses.len() < runs { s.uses.push([]) }
+    if d.from == d.to { return }
+    for r in (d.from / RUN)..((d.to + RUN - 1) / RUN) { s.gather(r) }
+}
+
+/// The materials of run `r`.
+priv fn Scene.gather(mut s: Scene, r: u64) {
+    s.uses[r].clear()
+    for i in (r * RUN)..std.num.min((r + 1) * RUN, s.insts.len()) {
+        let side = s.insts[i].w.max(s.insts[i].h)
+        let mat = s.insts[i].mat
+        let found = false
+        // From the end: neighbours tend to show the same.
+        let k = s.uses[r].len()
+        while k > 0 && !found {
+            k -= 1
+            if s.uses[r][k].mat == mat {
+                s.uses[r][k].side = s.uses[r][k].side.max(side)
+                found = true
+            }
+        }
+        if !found { s.uses[r].push(Use { mat, side }) }
+    }
+}
+
+// ---------------------------------------------------------------- visibility
+
+/// Materials in a partly visible run up to which all of them count as visible.
+const FEW: u64 = 4
+
+priv fn Scene.see(mut s: Scene, u: Use) {
+    let i = u.mat.to_u64()
+    if s.materials[i].seen != s.now {
+        s.materials[i].seen = s.now
+        s.materials[i].want = u.side
+        s.visible.push(u.mat)
+    } else {
+        s.materials[i].want = s.materials[i].want.max(u.side)
+    }
+}
+
+priv fn Scene.look_around(mut s: Scene, mut st: Store) {
+    st.refresh()
+    s.visible.clear()
+    s.shown.clear()
+    let view = st.cam.view(Vec2 { x: s.canvas.w.to_f32(), y: s.canvas.h.to_f32() })
+    let drag = st.drag ?? Vec2 {}
+    let dragging = st.drag.is_some() && st.selected_count > 0
+    // Where a dragged entity must start to be drawn in view.
+    let from = view.shift(Vec2 { x: -drag.x, y: -drag.y })
+    for r in 0..st.run_count() {
+        let b = st.run_box(r)
+        let near = b.hits(view)
+        if !near && !(dragging && b.hits(from)) { continue }
+        s.shown.push(r.to_u32())
+        if view.holds(b) || s.uses[r].len() <= FEW {
+            for k in 0..s.uses[r].len() { s.see(s.uses[r][k]) }
+            continue
+        }
+        for i in (r * RUN)..std.num.min((r + 1) * RUN, s.insts.len()) {
+            let e = s.insts[i]
+            let at = if dragging && (e.flags & 1) != 0 { from } else { view }
+            if Box2.from_rect(e.x, e.y, e.w, e.h).hits(at) { s.see(Use { mat: e.mat, side: e.w.max(e.h) }) }
+        }
+    }
+    s.stats.visible = s.visible.len().to_u32()
+}
+
+// ---------------------------------------------------------------- sizes
+
+/// `media` scaled so its longest side is `side`, or as it is when that's no smaller.
+pub fn fit_side(media: Size, side: u32) -> Size {
+    let most = media.longest()
+    if side >= most { return media }
+    // Doubles, so sizes round as the web's.
+    let k = side.to_f64() / most.to_f64()
+    Size { w: scaled(media.w, k), h: scaled(media.h, k) }
+}
+
+priv fn scaled(v: u32, k: f64) -> u32 { std.num.max(std.f64.floor(v.to_f64() * k + 0.5).to_u32(), 1) }
+
+/// The size to process a still at to show `projected` device pixels of its longest side: a few
+/// steps, with room for a zoom to grow into (the web's `getEntityRenderSize`).
+pub fn tier_size(media: Size, projected: f32) -> Size {
+    let want = projected * 1.25
+    if want >= media.longest().to_f32() { return media }
+    let tier: u32 = 64
+    while tier.to_f32() < want && tier < 4096 { tier *= 2 }
+    if tier.to_f32() < want { return media }
+    fit_side(media, tier)
+}
+
+/// The size for what's processed every frame: as it shows, in steps of 32 pixels or an eighth of
+/// its power of two (the web's `getContinuousOutputSize`).
+pub fn screen_size(media: Size, projected: f32) -> Size {
+    let step: f32 = 32.0
+    while step * 16.0 <= projected { step *= 2.0 }
+    let side = std.f32.ceil(projected / step) * step
+    if side >= media.longest().to_f32() { return media }
+    fit_side(media, std.num.max(side.to_u32(), 1))
+}
+
+// ---------------------------------------------------------------- textures
+
+priv fn Scene.texture(mut s: Scene, size: Size, kind: u32) -> u32 {
+    let id = s.next_texture
+    s.next_texture += 1
+    s.frame.op(OP_TEXTURE, [id, size.w, size.h, kind])
+    if kind != SCRATCH { s.texture_bytes += size.pixels() * 4 }
+    id
+}
+
+/// Scratch for one step of processing at one size. Steps run in order, so every material of that
+/// size uses the same.
+priv fn Scene.scratch_for(mut s: Scene, size: Size, step: u32) -> u32 {
+    for i in 0..s.scratch.len() {
+        if s.scratch[i].kind == step && s.scratch[i].size.w == size.w && s.scratch[i].size.h == size.h {
+            s.scratch[i].used = s.now
+            return s.scratch[i].id
+        }
+    }
+    let id = s.texture(size, SCRATCH)
+    s.scratch.push(Texture { id, size, kind: step, used: s.now })
+    id
+}
+
+/// Frames scratch and sources stay unused before they go.
+const SCRATCH_FRAMES: u64 = 120
+const SOURCE_FRAMES: u64 = 4
+
+priv fn Scene.sweep(mut s: Scene) {
+    let i: u64 = 0
+    while i < s.scratch.len() {
+        if s.now - s.scratch[i].used > SCRATCH_FRAMES {
+            s.frame.op(OP_DROP, [s.scratch[i].id])
+            let _ = s.scratch.swap_remove(i) catch { NotFound { .. } => { break } }
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < s.sources.len() {
+        if s.now - s.sources[i].used > SOURCE_FRAMES {
+            s.frame.op(OP_DROP, [s.sources[i].id])
+            s.texture_bytes -= s.sources[i].size.pixels() * 4
+            let _ = s.sources.swap_remove(i) catch { NotFound { .. } => { break } }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Asset `a`'s picture at `size`, uploading it if it isn't there: a video is imported instead.
+priv fn Scene.source(mut s: Scene, a: u32, size: Size) -> u32 {
+    let i = a.to_u64()
+    if (s.assets[i].flags & ASSET_VIDEO) != 0 { return VIDEO | a }
+    for k in 0..s.sources.len() {
+        if s.sources[k].key == i && s.sources[k].size.w == size.w && s.sources[k].size.h == size.h {
+            s.sources[k].used = s.now
+            if s.sources[k].rev != s.assets[i].rev {
+                s.sources[k].rev = s.assets[i].rev
+                s.upload(a, s.sources[k].id, 0, 0, 0, size)
+            }
+            return s.sources[k].id
+        }
+    }
+    let id = s.texture(size, SOURCE)
+    s.sources.push(Source { key: i, size, id, rev: s.assets[i].rev, used: s.now })
+    s.upload(a, id, 0, 0, 0, size)
+    id
+}
+
+priv fn Scene.upload(mut s: Scene, asset: u32, texture: u32, layer: u32, x: u32, y: u32, size: Size) {
+    s.stats.uploads += 1
+    s.frame.op(OP_UPLOAD, [asset, texture, layer, x, y, size.w, size.h])
+}
+
+/// A tile, making room by letting go of the ones unseen for longest.
+priv fn Scene.tile(mut s: Scene, size: Size) -> Option<Tile> {
+    loop {
+        if s.atlas.alloc(size.w, size.h) is .Some(t) {
+            if s.atlas.layers > s.atlas_layers {
+                s.atlas_layers = std.num.min(std.num.max(s.atlas.layers, s.atlas_layers * 2), s.atlas.max_layers)
+                s.frame.op(OP_GROW, [s.atlas_layers])
+            }
+            return .Some(t)
+        }
+        if !s.evict(true) { return .None }
+    }
+}
+
+/// Drop the results of the materials unseen for longest, a sixteenth of those there are at a
+/// time; whether there were any.
+priv fn Scene.evict(mut s: Scene, tiles: bool) -> bool {
+    let old: Vec<(u64, u32)> = []
+    for i in 0..s.materials.len() {
+        if s.materials[i].refs == 0 || s.materials[i].seen == s.now { continue }
+        let has = if tiles { s.materials[i].tile.is_some() } else { s.materials[i].own != 0 }
+        if has { old.push((s.materials[i].seen, i.to_u32())) }
+    }
+    if old.is_empty() { return false }
+    old.sort()
+    for k in 0..(old.len() / 16 + 1) {
+        s.drop_result(old[k].1)
+        s.stats.evicted += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------- processing
+
+/// Bring what shows up to date, within the frame's budgets.
+priv fn Scene.process(mut s: Scene, st: Store, clock: f32) {
+    let zoom = st.cam.zoom
+    if zoom != s.last_zoom { s.still = 0 } else { s.still += 1 }
+    s.last_zoom = zoom
+    let settled = s.still >= 2
+    let cold = s.budgets.cold
+    let resize = s.budgets.resize
+    let pixels = s.budgets.pixels
+    let first = true
+    for v in 0..s.visible.len() {
+        let m = s.visible[v]
+        let i = m.to_u64()
+        let p = st.params[s.materials[i].look.to_u64()]
+        let a = s.materials[i].asset.to_u64()
+        let media = s.assets[a].size
+        let video = (s.assets[a].flags & ASSET_VIDEO) != 0
+        if video && p.show_original {
+            if s.materials[i].gpu.state != SHOW_VIDEO {
+                s.drop_result(m)
+                s.show(m, GpuMat { x: 0.0, y: 0.0, w: media.w.to_f32(), h: media.h.to_f32(), layer: 0, state: SHOW_VIDEO, flags: 0, pad0: 0 })
+            }
+            continue
+        }
+        let projected = s.materials[i].want * zoom
+        let moves = p.uses_time()
+        let time = if p.animated() { clock } else { p.time }
+        let tier = tier_size(media, projected)
+        let size = if (moves || video) && s.screen_sized { screen_size(media, projected) } else { tier }
+        let have = s.materials[i].size
+        let fresh = s.materials[i].rev != s.assets[a].rev || (moves && s.materials[i].time != time)
+        let same = have.w == size.w && have.h == size.h
+        if p.animated() { s.busy = true }
+        if have.w == 0 {
+            // Reading a large original costs, however small it ends up.
+            let cost = std.num.max(size.pixels(), media.pixels() / 32)
+            if cold == 0 || (cost > pixels && !first) {
+                s.stats.unready += 1
+                continue
+            }
+            cold -= 1
+            pixels = if cost > pixels { 0 } else { pixels - cost }
+            first = false
+        } else if fresh && (moves || video) {
+            // Processed again whatever its size, so it may as well be the right one.
+        } else if !same {
+            let shrinks = size.pixels() < have.pixels()
+            // A zoom under way changes only what it has left far too soft.
+            let soft = size.longest() >= have.longest() * 3
+            if !settled && !soft && !(shrinks && s.materials[i].refs > 1) || resize == 0 || (size.pixels() > pixels && !first) {
+                s.stats.waiting += 1
+                if !fresh { continue }
+                size = have
+            } else {
+                resize -= 1
+                pixels = if size.pixels() > pixels { 0 } else { pixels - size.pixels() }
+                first = false
+            }
+        } else if !fresh {
+            continue
+        }
+        s.render(m, p, media, size, if moves && s.screen_sized { tier } else { size }, time)
+    }
+    s.flush_jobs()
+    if s.stats.unready > 0 || s.stats.waiting > 0 || !settled { s.busy = true }
+}
+
+/// Make material `m`'s result at `size` from its source at `source`.
+priv fn Scene.render(mut s: Scene, m: u32, p: Params, media: Size, size: Size, source: Size, time: f32) {
+    let i = m.to_u64()
+    let asset = s.materials[i].asset
+    let have = s.materials[i].size
+    if have.w != size.w || have.h != size.h {
+        let tile: Option<Tile> = .None
+        if size.longest() <= TILE_MAX {
+            // Its old tile goes first: nothing reads it before this frame's passes write it.
+            s.drop_result(m)
+            tile = s.tile(size)
+            if tile is .None {
+                s.stats.unready += 1
+                return
+            }
+        } else {
+            s.drop_result(m)
+            s.materials[i].own = s.texture(size, OUTPUT)
+        }
+        s.materials[i].tile = tile
+        s.materials[i].size = size
+    }
+    s.materials[i].rev = s.assets[asset.to_u64()].rev
+    s.materials[i].time = time
+    s.stats.processed += 1
+    let dest = match s.materials[i].tile {
+        .Some(t) => Dest { texture: 0, layer: t.layer, x: t.x, y: t.y, size }
+        .None => Dest { texture: s.materials[i].own, layer: 0, x: 0, y: 0, size }
+    }
+    let straight = p.show_original && (s.assets[asset.to_u64()].flags & ASSET_OPAQUE) == 0
+    s.show(m, GpuMat {
+        x: dest.x.to_f32(), y: dest.y.to_f32(), w: size.w.to_f32(), h: size.h.to_f32()
+        layer: dest.layer, state: if dest.texture == 0 { SHOW_TILE } else { SHOW_OWN }, flags: if straight { 1 } else { 0 }, pad0: 0
+    })
+    if p.show_original {
+        s.upload(asset, dest.texture, dest.layer, dest.x, dest.y, size)
+        return
+    }
+    let src = s.source(asset, source)
+    let base = uniforms(p, size, media, time)
+    let variant = p.effect() * 8 + p.kind()
+    if p.one_pass() {
+        set_origin(mut base, dest.x, dest.y)
+        let job = Job { source: src, block: s.frame.block(base), variant, dest }
+        if dest.texture == 0 { s.jobs.push(job) } else { s.draw_job(job, true) }
+        return
+    }
+    s.chain(p, src, base, variant, media, dest)
+}
+
+/// Scratch steps: the blurred source, the effect, the adjusted source, two blurs to mix, then the
+/// blur's and the bloom's levels.
+const STEP_BLURRED: u32 = 0
+const STEP_EFFECT: u32 = 1
+const STEP_ADJUSTED: u32 = 2
+const STEP_MIX: u32 = 3
+const STEP_BLUR: u32 = 8
+const STEP_BLOOM: u32 = 24
+
+/// Bloom's halvings for an output of `size`.
+priv fn bloom_levels(size: Size) -> u32 {
+    let side = size.longest()
+    if side <= 128 { 2 } else if side <= 256 { 3 } else if side <= 512 { 4 } else { 5 }
+}
+
+/// Bloom's radius in uv for a setting of 0 to 100.
+priv fn bloom_uv(radius: f32) -> f32 { 0.001 + radius / 100.0 * 0.029 }
+
+/// `size` halved `n` times.
+priv fn halved(size: Size, n: u32) -> Size {
+    Size { w: std.num.max(size.w >> n, 1), h: std.num.max(size.h >> n, 1) }
+}
+
+/// The passes of a look that takes several: blur, adjust, effect, bloom and post.
+priv fn Scene.chain(mut s: Scene, p: Params, src: u32, look: [u32; 128], variant: u32, media: Size, dest: Dest) {
+    let base = look
+    let size = dest.size
+    let from = src
+    let blur = blur_of(p.blur * size.longest().to_f32() / media.longest().to_f32())
+    if blur.levels > 0 {
+        let to = s.scratch_for(size, STEP_BLURRED)
+        if blur.mix > 0.0 {
+            let a = s.scratch_for(size, STEP_MIX)
+            let b = s.scratch_for(size, STEP_MIX + 1)
+            s.kawase(base, from, a, size, blur.levels, blur.offset)
+            s.kawase(base, from, b, size, blur.levels + 1, 0.0)
+            let u = base
+            set_blur(mut u, blur.mix, false, size)
+            s.pass(PIPE_MIX, 0, a, b, to, size, u)
+        } else {
+            s.kawase(base, from, to, size, blur.levels, blur.offset)
+        }
+        from = to
+    }
+    if !p.neutral() {
+        let to = s.scratch_for(size, STEP_ADJUSTED)
+        s.pass(PIPE_ADJUST, 0, from, NO_AUX, to, size, base)
+        from = to
+    }
+    if !p.has_post() {
+        set_origin(mut base, dest.x, dest.y)
+        let block = s.frame.block(base)
+        s.draw_job(Job { source: from, block, variant, dest }, dest.texture != 0)
+        return
+    }
+    let b = s.scratch_for(size, STEP_EFFECT)
+    s.pass(PIPE_EFFECT, variant, from, GLYPHS, b, size, base)
+    let glow = NO_AUX
+    if p.has_bloom() {
+        glow = s.bloom(base, b, size, bloom_uv(p.bloom_radius))
+    } else {
+        no_bloom(mut base)
+    }
+    set_origin(mut base, dest.x, dest.y)
+    let block = s.frame.block(base)
+    s.begin(dest, dest.texture != 0)
+    s.draw(PIPE_POST, 0, b, glow, block, dest)
+    s.frame.op(OP_END, [])
+}
+
+/// Blur `src` into `dst`: down `levels` halvings and back up.
+priv fn Scene.kawase(mut s: Scene, base: [u32; 128], src: u32, dst: u32, size: Size, levels: u32, offset: f32) {
+    let from = src
+    let from_size = size
+    for l in 1..=levels {
+        let to_size = halved(size, l)
+        let to = s.scratch_for(to_size, STEP_BLUR + l)
+        let u = base
+        set_blur(mut u, offset, false, from_size)
+        s.pass(PIPE_DOWN, 0, from, NO_AUX, to, to_size, u)
+        from = to
+        from_size = to_size
+    }
+    let l = levels
+    while l > 0 {
+        l -= 1
+        let to_size = halved(size, l)
+        let to = if l == 0 { dst } else { s.scratch_for(to_size, STEP_BLUR + l) }
+        let u = base
+        set_res(mut u, to_size)
+        set_blur(mut u, offset, false, from_size)
+        s.pass(PIPE_UP, 0, from, NO_AUX, to, to_size, u)
+        from = to
+        from_size = to_size
+    }
+}
+
+/// The glow of `src`: its bright parts halved down, then each level added to the one above.
+priv fn Scene.bloom(mut s: Scene, base: [u32; 128], src: u32, size: Size, radius: f32) -> u32 {
+    let levels = bloom_levels(size)
+    let from = src
+    let from_size = size
+    for l in 1..=levels {
+        let to_size = halved(size, l)
+        let to = s.scratch_for(to_size, STEP_BLOOM + l)
+        let u = base
+        set_blur(mut u, 0.0, l == 1, from_size)
+        s.pass(PIPE_GLOW_DOWN, 0, from, NO_AUX, to, to_size, u)
+        from = to
+        from_size = to_size
+    }
+    let l = levels
+    while l > 1 {
+        l -= 1
+        let to_size = halved(size, l)
+        let to = s.scratch_for(to_size, STEP_BLOOM + l)
+        let u = base
+        set_res(mut u, to_size)
+        set_blur(mut u, radius, false, from_size)
+        s.pass(PIPE_GLOW_UP, 0, from, NO_AUX, to, to_size, u)
+        from = to
+        from_size = to_size
+    }
+    from
+}
+
+priv fn Scene.pass(mut s: Scene, pipe: u32, variant: u32, src: u32, aux: u32, to: u32, size: Size, u: [u32; 128]) {
+    let dest = Dest { texture: to, layer: 0, x: 0, y: 0, size }
+    let block = s.frame.block(u)
+    s.begin(dest, pipe != PIPE_GLOW_UP)
+    s.draw(pipe, variant, src, aux, block, dest)
+    s.frame.op(OP_END, [])
+}
+
+priv fn Scene.begin(mut s: Scene, d: Dest, clear: bool) {
+    s.frame.op(OP_BEGIN, [d.texture, d.layer, if clear { 1 } else { 0 }])
+}
+
+priv fn Scene.draw(mut s: Scene, pipe: u32, variant: u32, src: u32, aux: u32, block: u32, d: Dest) {
+    s.frame.op(OP_DRAW, [pipe, variant, src, aux, block, d.x, d.y, d.size.w, d.size.h])
+}
+
+priv fn Scene.draw_job(mut s: Scene, j: Job, clear: bool) {
+    s.begin(j.dest, clear)
+    s.draw(PIPE_EFFECT, j.variant, j.source, GLYPHS, j.block, j.dest)
+    s.frame.op(OP_END, [])
+}
+
+priv fn Scene.flush_jobs(mut s: Scene) {
+    if s.jobs.is_empty() { return }
+    // By layer, then by pipeline.
+    s.jobs.sort_by_key() { j => j.dest.layer.to_u64() * 4096 + j.variant.to_u64() }
+    let layer: u32 = std.u32.MAX
+    for k in 0..s.jobs.len() {
+        let j = s.jobs[k]
+        if j.dest.layer != layer {
+            if k > 0 { s.frame.op(OP_END, []) }
+            layer = j.dest.layer
+            s.begin(j.dest, false)
+        }
+        s.draw(PIPE_EFFECT, j.variant, j.source, GLYPHS, j.block, j.dest)
+    }
+    s.frame.op(OP_END, [])
+    s.jobs.clear()
+}
+
+// ---------------------------------------------------------------- the frame
+
+/// Draw the canvas's instances in z order: tiles in as few draws as the others between allow.
+priv fn Scene.compose(mut s: Scene, st: Store) {
+    s.frame.op(OP_CANVAS, [])
+    let first: u64 = 0
+    let end: u64 = 0
+    for k in 0..s.shown.len() {
+        let r = s.shown[k].to_u64()
+        let from = r * RUN
+        let to = std.num.min(from + RUN, s.insts.len())
+        if from != end {
+            s.tiles(first, end)
+            first = from
+        }
+        end = to
+        s.stats.instances += (to - from).to_u32()
+        let own = false
+        for u in s.uses[r] {
+            if s.mats[u.mat.to_u64()].state >= SHOW_OWN { own = true }
+        }
+        if !own { continue }
+        for i in from..to {
+            let m = s.insts[i].mat.to_u64()
+            let state = s.mats[m].state
+            if state < SHOW_OWN || s.materials[m].seen != s.now { continue }
+            s.tiles(first, i)
+            first = i + 1
+            s.frame.op(OP_OWN, [i.to_u32(), if state == SHOW_OWN { s.materials[m].own } else { VIDEO | s.materials[m].asset }])
+            s.stats.draws += 1
+        }
+    }
+    s.tiles(first, end)
+}
+
+priv fn Scene.tiles(mut s: Scene, from: u64, to: u64) {
+    if from >= to { return }
+    s.frame.op(OP_TILES, [from.to_u32(), (to - from).to_u32()])
+    s.stats.draws += 1
+}
+
+/// Plan a frame at `clock` seconds: what the host has to do is in `frame`.
+pub fn Scene.plan(mut s: Scene, mut st: Store, clock: f32) {
+    s.now += 1
+    s.busy = false
+    s.stats = Stats {}
+    s.sync(mut st)
+    s.look_around(mut st)
+    s.process(st, clock)
+    while s.texture_bytes > s.budgets.bytes && s.evict(false) {}
+    s.sweep()
+    s.compose(st)
+    s.frame.finish()
+    s.stats.materials = (s.materials.len() - s.free_mats.len()).to_u32()
+}

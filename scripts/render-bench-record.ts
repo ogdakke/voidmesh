@@ -427,6 +427,8 @@ function startChrome(
     "--enable-unsafe-webgpu",
     "--enable-features=WebGPUDeveloperFeatures",
     "--window-size=1920,1080",
+    // Linux needs flags of its own for WebGPU. Chrome obeys the last of a repeated switch.
+    ...(process.env.BENCH_CHROME_ARGS?.split(" ").filter(Boolean) ?? []),
     "about:blank",
   ];
   if (headless) args.unshift("--headless=new");
