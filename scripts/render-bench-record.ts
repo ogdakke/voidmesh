@@ -208,7 +208,10 @@ async function main(): Promise<void> {
         // The resample lands on a different surface offset when staged, which rounds a few
         // channel values one step apart; anything larger is a wrong region or stale pixels.
         const maxDifference = (guard as { maxDifference?: number } | undefined)?.maxDifference;
-        if (maxDifference === undefined || maxDifference > 1) process.exitCode = 1;
+        // Decoded images shrink on the CPU, where an image's place on the surface can round a
+        // few samples to the next weight.
+        const limit = options.decodedSources ? 4 : 1;
+        if (maxDifference === undefined || maxDifference > limit) process.exitCode = 1;
         return;
       }
       if (options.cpuProfile) {
