@@ -1427,6 +1427,22 @@ function createManyEntitySelection(
   return new Set(entities.slice(0, selectedCount).map((entity) => entity.id));
 }
 
+/**
+ * `?sources=decoded`: images come from encoded files, as the app's do. A bitmap made from a canvas
+ * may stay on the GPU while a decoded one is in memory, so resizing and uploading them cost
+ * very different amounts.
+ */
+const decodedSources = new URLSearchParams(window.location.search).get("sources") === "decoded";
+
+async function encodeAndDecode(bitmap: ImageBitmap, type: string): Promise<ImageBitmap> {
+  const offscreen = new OffscreenCanvas(bitmap.width, bitmap.height);
+  const context = offscreen.getContext("2d");
+  if (!context) throw new Error("Could not create the source encoding context");
+  context.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  return createImageBitmap(await offscreen.convertToBlob({ type }));
+}
+
 async function createSyntheticImageAssets(options: {
   count: number;
   blobType: string;
@@ -1437,7 +1453,8 @@ async function createSyntheticImageAssets(options: {
     count: options.count,
     batchSize: 32,
     create: async (index) => {
-      const bitmap = await options.createBitmap(index);
+      const drawn = await options.createBitmap(index);
+      const bitmap = decodedSources ? await encodeAndDecode(drawn, options.blobType) : drawn;
       try {
         return createImageAsset({
           id: options.id?.(index),

@@ -16,8 +16,8 @@ const RUN_TIMEOUT_MS = 120_000;
 /** `blood16f` stores outputs in the app's half-float format, to tell format from code. */
 const VARIANTS: Record<string, string> = {
   web: "",
-  blood: "?renderer=blood",
-  blood16f: "?renderer=blood&outputFormat=rgba16float",
+  blood: "&renderer=blood",
+  blood16f: "&renderer=blood&outputFormat=rgba16float",
 };
 
 const METRICS = [
@@ -51,6 +51,8 @@ const { values: options } = parseArgs({
     scenarios: { type: "string" },
     variants: { type: "string", default: Object.keys(VARIANTS).join(",") },
     "video-url": { type: "string" },
+    /** `decoded` images come from files, as the app's do; `canvas` ones may stay on the GPU. */
+    sources: { type: "string", default: "decoded" },
   },
 });
 if (!options.scenarios) throw new Error("--scenarios is required: comma-separated scenario ids");
@@ -101,7 +103,13 @@ async function record(variant: string, scenario: string, round: number): Promise
   if (query === undefined) throw new Error(`Unknown variant ${variant}`);
   const child = Bun.spawn(
     [
-      ...["bun", "run", "scripts/render-bench-record.ts", "--url", PAGE + query],
+      ...[
+        "bun",
+        "run",
+        "scripts/render-bench-record.ts",
+        "--url",
+        `${PAGE}?sources=${options.sources}${query}`,
+      ],
       ...["--scenario", scenario, "--out-dir", out],
       ...(options["video-url"] ? ["--video-url", options["video-url"]] : []),
     ],

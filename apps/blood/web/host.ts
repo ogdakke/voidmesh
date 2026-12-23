@@ -765,7 +765,8 @@ export class WebGpuHost {
       return existing;
     }
     const canvas = new OffscreenCanvas(width, height);
-    const context = canvas.getContext("2d", { alpha });
+    // Decoded pictures are in memory, so shrinking them there beats sending all of each to the GPU.
+    const context = canvas.getContext("2d", { alpha, willReadFrequently: true });
     if (!context) throw new Error("Could not create the Blood upload canvas");
     const stage = { canvas, context };
     if (alpha) this.#alphaStage = stage;
