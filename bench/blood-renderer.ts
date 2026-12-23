@@ -6,7 +6,7 @@ import type { DragSelectMode, RenderState } from "#engine";
 import { MediaType, type ShaderCanvasEntity } from "#types/canvas.ts";
 import { BloodEngine, type FrameStats, type MarqueeMode } from "../apps/blood/web/engine.ts";
 import { WebGpuHost, type GridLook } from "../apps/blood/web/host.ts";
-import { encodeLook } from "../apps/blood/web/look.ts";
+import { effectVariant, encodeLook, needsPasses } from "../apps/blood/web/look.ts";
 
 /** Layers of 1024×1024 the atlas may have: 384 MB at eight bits a channel. */
 const MAX_LAYERS = 96;
@@ -156,6 +156,7 @@ export class BloodRenderer {
       const bloodId = this.#ids.get(id);
       if (!entity?.textureDirty || bloodId === undefined) continue;
       engine.restyle(bloodId, engine.look(encodeLook(entity.shaderType, entity.shaderParams)));
+      this.#prepare(entity, host);
       entity.textureDirty = false;
     }
     for (const { entity, asset } of this.#videos) {
@@ -201,6 +202,7 @@ export class BloodRenderer {
 
     const assets = new Map<object, number>();
     const looks = new Map<object, Map<string, number>>();
+    const prepared = new Set<number>();
     const what = new Uint32Array(entities.length * 2);
     const rects = new Float32Array(entities.length * 4);
     for (const [index, entity] of entities.entries()) {
@@ -231,6 +233,12 @@ export class BloodRenderer {
         look = engine.look(encodeLook(entity.shaderType, entity.shaderParams));
         shaderLooks.set(entity.shaderType, look);
       }
+      // Videos and images run one look on different pipelines.
+      const use = look * 2 + Number(media.type === MediaType.video);
+      if (!prepared.has(use)) {
+        prepared.add(use);
+        this.#prepare(entity, host);
+      }
       what.set([asset, look], index * 2);
       rects.set(
         [entity.position.x, entity.position.y, entity.size.width, entity.size.height],
@@ -240,6 +248,14 @@ export class BloodRenderer {
     }
     const first = engine.add(what, rects);
     for (const [index, entity] of entities.entries()) this.#ids.set(entity.id, first + index);
+  }
+
+  /** Start compiling what an entity's look runs. */
+  #prepare({ shaderType, shaderParams, mediaSource }: ShaderCanvasEntity, host: WebGpuHost): void {
+    if (shaderParams.showOriginal) return;
+    const variant = effectVariant(encodeLook(shaderType, shaderParams), shaderParams);
+    const video = mediaSource.type === MediaType.video;
+    void host.prepare(variant, { video, passes: needsPasses(shaderParams) });
   }
 
   removeEntityTexture(entityId: string): void {

@@ -110,6 +110,24 @@ export function encodeLook(shader: ShaderType, params: ShaderParams): Float32Arr
   return look;
 }
 
+/** The effect pass a look runs, as Blood numbers them: `effect * 8 + kind`. */
+export function effectVariant(look: Float32Array, params: ShaderParams): number {
+  const [shader = 0] = look;
+  // Where `look` keeps the kinds of the shaders that have them.
+  const kindAt: Partial<Record<number, number>> = { 3: 9, 4: 10, 5: 12, 6: 19 };
+  const at = kindAt[shader];
+  const kind = at === undefined ? 0 : (look[at] ?? 0);
+  return (params.showOriginal ? 0 : shader + 1) * 8 + kind;
+}
+
+/** Whether a look takes more than its effect pass. */
+export function needsPasses({ showOriginal, adjustments, postProcess }: ShaderParams): boolean {
+  if (showOriginal) return false;
+  const { brightness = 0.5, contrast = 0.5, saturation = 0.5, blur = 0 } = adjustments ?? {};
+  const adjusted = brightness !== 0.5 || contrast !== 0.5 || saturation !== 0.5 || blur > 0;
+  return adjusted || (postProcess?.enabled ?? false);
+}
+
 function byte(value: number): number {
   return Math.round(Math.min(1, Math.max(0, value)) * 255);
 }

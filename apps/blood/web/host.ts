@@ -36,7 +36,10 @@ const ENTRY_POINTS = [
   "fs_mix",
 ];
 const PIPE_EFFECT = 4;
+const PIPE_POST = 5;
 const PIPE_GLOW_UP = 6;
+/** The passes that can be the first to read a source: adjust, blur's first and the effect. */
+const FIRST_PIPES = [0, 1, PIPE_EFFECT];
 const ADDED: GPUBlendComponent = { srcFactor: "one", dstFactor: "one", operation: "add" };
 
 const ATLAS_SIDE = 1024;
@@ -108,6 +111,7 @@ export class WebGpuHost {
   readonly #processModule: GPUShaderModule;
   readonly #videoModule: GPUShaderModule;
   readonly #pipelines: Map<number, GPURenderPipeline> = new Map();
+  readonly #preparing: Set<number> = new Set();
   readonly #worldLayout: GPUBindGroupLayout;
   readonly #tilesLayout: GPUBindGroupLayout;
   readonly #ownLayout: GPUBindGroupLayout;
@@ -549,16 +553,62 @@ export class WebGpuHost {
     }));
   }
 
+  /**
+   * Compile what an effect needs before a frame draws with it: a pipeline first compiled in a
+   * frame holds that frame up. `variant` is the effect pass's (`effectVariant` in `look.ts`).
+   */
+  async prepare(variant: number, { video, passes }: { video: boolean; passes: boolean }) {
+    const scratch = this.#color.intermediateFormat;
+    const output = this.#outputFormat;
+    const wanted: Array<[pipe: number, video: boolean, format: GPUTextureFormat]> = [
+      [PIPE_EFFECT, video, output],
+    ];
+    if (passes) {
+      wanted.push([PIPE_EFFECT, false, output], [PIPE_POST, false, output]);
+      for (const pipe of ENTRY_POINTS.keys()) wanted.push([pipe, false, scratch]);
+      if (video) for (const pipe of FIRST_PIPES) wanted.push([pipe, true, scratch]);
+    }
+    await Promise.all(
+      wanted.map(async ([pipe, fromVideo, format]) => {
+        const key = this.#pipelineKey(pipe, variant, fromVideo, format);
+        if (this.#pipelines.has(key) || this.#preparing.has(key)) return;
+        this.#preparing.add(key);
+        const pipeline = await this.#device.createRenderPipelineAsync(
+          this.#describe(pipe, variant, fromVideo, format),
+        );
+        this.#preparing.delete(key);
+        if (!this.#pipelines.has(key)) this.#pipelines.set(key, pipeline);
+      }),
+    );
+  }
+
+  #pipelineKey(pipe: number, variant: number, video: boolean, format: GPUTextureFormat): number {
+    const effect = pipe === PIPE_EFFECT ? variant : 0;
+    return effect * 32 + pipe * 4 + (video ? 2 : 0) + (format === this.#outputFormat ? 1 : 0);
+  }
+
   #pipeline(
     pipe: number,
     variant: number,
     video: boolean,
     format: GPUTextureFormat,
   ): GPURenderPipeline {
-    const effect = pipe === PIPE_EFFECT ? variant : 0;
-    const key = effect * 32 + pipe * 4 + (video ? 2 : 0) + (format === this.#outputFormat ? 1 : 0);
+    const key = this.#pipelineKey(pipe, variant, video, format);
     let pipeline = this.#pipelines.get(key);
-    if (pipeline) return pipeline;
+    if (!pipeline) {
+      pipeline = this.#device.createRenderPipeline(this.#describe(pipe, variant, video, format));
+      this.#pipelines.set(key, pipeline);
+    }
+    return pipeline;
+  }
+
+  #describe(
+    pipe: number,
+    variant: number,
+    video: boolean,
+    format: GPUTextureFormat,
+  ): GPURenderPipelineDescriptor {
+    const effect = pipe === PIPE_EFFECT ? variant : 0;
     const module = video ? this.#videoModule : this.#processModule;
     const entryPoint = ENTRY_POINTS[pipe];
     if (entryPoint === undefined) throw new Error(`Unknown Blood pass ${pipe}`);
@@ -567,7 +617,7 @@ export class WebGpuHost {
       KIND: effect & 7,
       P3: Number(this.#color.supportsP3),
     };
-    pipeline = this.#device.createRenderPipeline({
+    return {
       label: `Blood ${entryPoint} ${variant}`,
       layout: this.#device.createPipelineLayout({
         bindGroupLayouts: [video ? this.#videoLayout : this.#processLayout],
@@ -581,9 +631,7 @@ export class WebGpuHost {
           { format, ...(pipe === PIPE_GLOW_UP && { blend: { color: ADDED, alpha: ADDED } }) },
         ],
       },
-    });
-    this.#pipelines.set(key, pipeline);
-    return pipeline;
+    };
   }
 
   #processBind(source: number, aux: number): GPUBindGroup {
