@@ -44,6 +44,7 @@ const SCALE_DIVISOR: f32 = 1022.0;
 const FLAG_SELECTED: u32 = 1u << 26u;
 const FLAG_DEBUG: u32 = 1u << 27u;
 const FLAG_LOCKED: u32 = 1u << 28u;
+const FLAG_PREMULTIPLIED: u32 = 1u << 29u;
 
 fn instanceRotation(entity: EntityInstance) -> f32 {
   return f32(entity.packedState & ROTATION_MASK) * ROTATION_TO_RADIANS;
@@ -71,6 +72,7 @@ struct VertexOutput {
   @location(2) @interpolate(flat) debugMode: u32,
   @location(8) @interpolate(flat) actionCard: u32,
   @location(9) @interpolate(flat) opaqueMargin: vec2f,
+  @location(10) @interpolate(flat) premultiplied: u32,
 }
 
 fn intersectsDragSelection(entity: EntityInstance, cosR: f32, sinR: f32) -> bool {
@@ -145,6 +147,7 @@ fn compositionVertex(vertexIndex: u32, instanceIndex: u32) -> VertexOutput {
   output.cardPose = vec2f(cosR, sinR);
   output.isSelected = select(0u, 1u, selected);
   output.debugMode = select(0u, 1u, hasInstanceFlag(entity, FLAG_DEBUG));
+  output.premultiplied = select(0u, 1u, hasInstanceFlag(entity, FLAG_PREMULTIPLIED));
   return output;
 }
 
@@ -170,7 +173,7 @@ fn fs_occlusion(input: VertexOutput) {
 
 @fragment
 fn fs_restore(input: VertexOutput) -> @location(0) vec4f {
-  let paint = CrossingPaint(input.crossingSlice, input.isSelected, input.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom));
+  let paint = CrossingPaint(input.crossingSlice, input.isSelected, input.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom), input.premultiplied != 0u);
   if (input.actionCard != 0u) { return crossingColor(input.uv, input.world, input.contactRange, input.cardSize, input.cardPose, paint); }
   if (!crossingTouchesLifted(input.world, input.contactRange)) { discard; }
   if (textureOpaque[0] != 0u && all(input.uv > input.opaqueMargin) && all(input.uv < vec2f(1.0) - input.opaqueMargin)) {
@@ -251,12 +254,13 @@ fn vs_interactive(
   output.cardPose = vec2f(cosR, sinR);
   output.isSelected = select(0u, 1u, selected);
   output.debugMode = select(0u, 1u, hasInstanceFlag(entity, FLAG_DEBUG));
+  output.premultiplied = select(0u, 1u, hasInstanceFlag(entity, FLAG_PREMULTIPLIED));
   return output;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
-  let textureColor = crossingColor(input.uv, input.world, input.contactRange, input.cardSize, input.cardPose, CrossingPaint(input.crossingSlice, input.isSelected, input.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom)));
+  let textureColor = crossingColor(input.uv, input.world, input.contactRange, input.cardSize, input.cardPose, CrossingPaint(input.crossingSlice, input.isSelected, input.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom), input.premultiplied != 0u));
   return textureColor;
 }
 

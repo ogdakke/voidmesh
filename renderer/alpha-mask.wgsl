@@ -27,7 +27,5 @@ fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
   let uv = clamp(fragCoord.xy / dims, vec2f(0.0), vec2f(1.0));
   let effectColor = textureSample(effectTexture, texSampler, uv);
   let sourceAlpha = textureSample(maskTexture, texSampler, uv).a;
-  let alpha = select(effectColor.a, 0.0, sourceAlpha <= 0.0001);
-
-  return vec4f(effectColor.rgb, alpha);
+  return select(effectColor, vec4f(0.0), sourceAlpha <= 0.0001);
 }

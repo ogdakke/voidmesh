@@ -1,5 +1,6 @@
 // Full-screen copy pass: samples rgba16float source, outputs to rgba8unorm target.
 // Used by the export pipeline to convert 16-bit intermediates to 8-bit for readback.
+// The fragment entry point decides what happens to alpha: see CopyAlpha in copy-pass.ts.
 
 @group(0) @binding(0) var inputTexture: texture_2d<f32>;
 @group(0) @binding(1) var inputSampler: sampler;
@@ -20,6 +21,18 @@ fn vs_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 }
 
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4f {
+fn fs_keep(in: VertexOutput) -> @location(0) vec4f {
   return textureSample(inputTexture, inputSampler, in.uv);
+}
+
+@fragment
+fn fs_premultiply(in: VertexOutput) -> @location(0) vec4f {
+  let color = textureSample(inputTexture, inputSampler, in.uv);
+  return vec4f(color.rgb * color.a, color.a);
+}
+
+@fragment
+fn fs_unpremultiply(in: VertexOutput) -> @location(0) vec4f {
+  let color = textureSample(inputTexture, inputSampler, in.uv);
+  return vec4f(color.rgb / max(color.a, 0.0001), color.a);
 }

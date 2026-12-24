@@ -160,7 +160,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   // Write particle
   particles[idx].position = worldPos;
   particles[idx].velocity = velocity;
-  particles[idx].color = color;
+  // The snapshot is premultiplied, but particles blend straight colors.
+  particles[idx].color = vec4f(color.rgb / color.a, color.a);
   particles[idx].life = 1.0;
   particles[idx].size = baseSize;
   particles[idx].spawnDelay = spawnDelay;

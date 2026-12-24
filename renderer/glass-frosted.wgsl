@@ -160,5 +160,5 @@ fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
   // --- Step 6: Combine ---
   let result = sampledColor.rgb * caustic + edgeHighlight;
 
-  return vec4f(clamp(result, vec3f(0.0), vec3f(1.0)), sampledColor.a);
+  return vec4f(clamp(result, vec3f(0.0), vec3f(1.0)) * sampledColor.a, sampledColor.a);
 }

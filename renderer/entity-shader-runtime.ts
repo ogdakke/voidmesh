@@ -2,7 +2,7 @@ import { config } from "#config";
 import { isErrorDiffusion, ShaderType } from "#types/canvas.ts";
 import type { MediaAlphaMode, RGBA } from "#types/canvas.ts";
 import { AlphaMaskPass } from "./alpha-mask-pass.ts";
-import { CopyPass } from "./copy-pass.ts";
+import { CopyAlpha, CopyPass } from "./copy-pass.ts";
 import type {
   EffectRenderEntity,
   EffectShaderSettings,
@@ -89,7 +89,11 @@ export class EntityShaderRuntime {
       this.#colorConfig.intermediateFormat,
       this.#colorConfig.supportsP3,
     );
-    this.#passthroughCopyPass = new CopyPass(this.#device, this.#colorConfig.intermediateFormat);
+    this.#passthroughCopyPass = new CopyPass(
+      this.#device,
+      this.#colorConfig.intermediateFormat,
+      CopyAlpha.premultiply,
+    );
     this.#alphaMaskPass = new AlphaMaskPass(this.#device, this.#colorConfig.intermediateFormat);
   }
 
