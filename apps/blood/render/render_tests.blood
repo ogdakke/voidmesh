@@ -1,0 +1,173 @@
+namespace voidmesh
+
+/// Read `f`'s ops back: how many of `code` there are.
+fn ops_of(f: Frame, code: u32) -> u64 {
+    let lens: [u64; 11] = [0, 4, 1, 1, 7, 3, 13, 0, 0, 2, 2]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < f.ops.len() {
+        if f.ops[i] == code { n += 1 }
+        i += 1 + lens[f.ops[i].to_u64()]
+    }
+    n
+}
+
+fn plan(mut s: Scene, mut st: Store, clock: f32) {
+    s.frame.clear()
+    s.plan(mut st, clock)
+}
+
+/// `n` entities in rows of 32, over `assets` pictures.
+fn canvas(n: u64, assets: u64, look: Params) -> (Scene, Store) {
+    let st = Store.new()
+    let s = Scene.new()
+    s.canvas = Size { w: 1280, h: 720 }
+    for _ in 0..assets { s.add_asset(Size { w: 512, h: 512 }, ASSET_OPAQUE) }
+    let l = st.look(look)
+    let items = Vec.from_fn(n) { i => Entity { id: 0, asset: (i % assets).to_u32(), look: l, x: (i % 32).to_f32() * 40.0, y: (i / 32).to_f32() * 40.0, w: 32.0, h: 32.0 } }
+    st.add(move items)
+    (move s, move st)
+}
+
+fn original() -> Params { Params { show_original: true, ..Params.default() } }
+
+test "tiles never overlap, and freed ones are used again" {
+    let a = Atlas.new(8)
+    let tiles: Vec<Tile> = []
+    for i in 0..400 {
+        let w: u32 = 17 + (i % 7).to_u32() * 31
+        let h: u32 = 20 + (i % 5).to_u32() * 27
+        let .Some(t) = a.alloc(w, h) else { continue }
+        tiles.push(t)
+        if i % 3 == 2 {
+            let old = tiles.remove_copy(i / 5)?
+            a.free(old)
+        }
+    }
+    for i in 0..tiles.len() {
+        for j in 0..i {
+            let p = tiles[i]
+            let q = tiles[j]
+            assert p.layer != q.layer || p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y
+        }
+    }
+    for t in tiles { a.free(t) }
+    assert a.live == 0
+    for _ in 0..100 { assert a.alloc(203, 128) is .Some(_) }
+    // Four across and eight down a layer.
+    assert a.layers <= 4
+}
+
+test "sizes follow the web's tiers" {
+    let photo = Size { w: 1034, h: 1435 }
+    let t = tier_size(photo, 40.0)
+    assert t.w == 46 && t.h == 64
+    assert tier_size(Size { w: 1024, h: 1024 }, 300.0).w == 512
+    assert tier_size(Size { w: 1024, h: 1024 }, 900.0).w == 1024
+    assert tier_size(Size { w: 40, h: 20 }, 5.0).w == 40
+    assert screen_size(Size { w: 1024, h: 1024 }, 281.0).w == 288
+    assert screen_size(Size { w: 4096, h: 4096 }, 1100.0).w == 1152
+}
+
+test "entities showing the same share one material" {
+    let (s, st) = canvas(500, 1, original())
+    plan(mut s, mut st, 0.0)
+    assert s.stats.materials == 1
+    assert ops_of(s.frame, OP_UPLOAD) == 1
+    assert ops_of(s.frame, OP_TILES) == 1
+}
+
+test "a still canvas asks for nothing but its draw" {
+    let (s, st) = canvas(200, 40, Params.default())
+    for _ in 0..10 { plan(mut s, mut st, 0.0) }
+    s.inst_dirty = Span { from: 0, to: 0 }
+    s.mat_dirty = Span { from: 0, to: 0 }
+    plan(mut s, mut st, 0.0)
+    assert s.stats.processed == 0 && s.stats.unready == 0
+    assert !s.busy
+    assert ops_of(s.frame, OP_BEGIN) == 0
+    assert s.inst_dirty.from == s.inst_dirty.to
+    // Panning changes neither.
+    st.cam = st.cam.pan(Vec2 { x: 3.0, y: 0.0 })
+    plan(mut s, mut st, 0.0)
+    assert s.stats.processed == 0 && s.inst_dirty.from == s.inst_dirty.to
+}
+
+test "new pictures are processed a budget at a time" {
+    let (s, st) = canvas(200, 100, original())
+    plan(mut s, mut st, 0.0)
+    assert s.stats.processed == 16
+    assert s.stats.unready == 84
+    assert s.busy
+    for _ in 0..6 { plan(mut s, mut st, 0.0) }
+    assert s.stats.unready == 0
+}
+
+test "removing entities frees what only they showed" {
+    let (s, st) = canvas(100, 100, original())
+    s.budgets.cold = 1000
+    plan(mut s, mut st, 0.0)
+    assert s.atlas.live == 100
+    for i in 0..60 { st.select(i, true) }
+    st.remove_selected()
+    plan(mut s, mut st, 0.0)
+    assert s.atlas.live == 40 && s.stats.materials == 40
+    st.undo()
+    plan(mut s, mut st, 0.0)
+    assert s.atlas.live == 100
+}
+
+test "flowing glass is processed every frame, a still look once" {
+    let p = Params { shader: .Glass, glass_kind: GLASS_FLOWING, post: false, ..Params.default() }
+    let (s, st) = canvas(4, 4, p)
+    plan(mut s, mut st, 0.0)
+    plan(mut s, mut st, 0.1)
+    assert s.stats.processed == 4 && s.stats.uploads == 0
+    assert s.busy
+}
+
+test "videos draw between the tiles around them, in order" {
+    let (s, st) = canvas(9, 3, original())
+    s.assets[1].flags = ASSET_VIDEO
+    plan(mut s, mut st, 0.0)
+    assert ops_of(s.frame, OP_OWN) == 3
+    assert ops_of(s.frame, OP_TILES) == 4
+    assert s.stats.uploads == 2
+}
+
+test "a zoom back shows what was made on the way" {
+    let (s, st) = canvas(8, 8, original())
+    for _ in 0..4 { plan(mut s, mut st, 0.0) }
+    st.cam.zoom = 6.0
+    for _ in 0..8 { plan(mut s, mut st, 0.0) }
+    st.cam.zoom = 1.0
+    plan(mut s, mut st, 0.0)
+    assert s.stats.uploads == 0 && s.stats.waiting == 0
+    // A new picture outdates the spares too.
+    for a in 0..8 { s.touch_asset(a.to_u32()) }
+    st.cam.zoom = 6.0
+    let made: u32 = 0
+    for _ in 0..8 {
+        plan(mut s, mut st, 0.0)
+        made += s.stats.uploads
+    }
+    assert made > 0
+    // Every tile goes with its material.
+    st.select_all(true)
+    st.remove_selected()
+    plan(mut s, mut st, 0.0)
+    assert s.atlas.live == 0
+}
+
+test "only what shows of a moving effect is processed" {
+    let p = Params { shader: .Glass, glass_kind: GLASS_FLOWING, post: false, ..Params.default() }
+    let (s, st) = canvas(1, 1, p)
+    st.cam.zoom = 20.0
+    st.cam.offset = Vec2 { x: 16.0, y: 0.0 }
+    plan(mut s, mut st, 0.0)
+    plan(mut s, mut st, 0.1)
+    let i: u64 = 0
+    while s.frame.ops[i] != OP_DRAW { i += 1 }
+    let full = s.frame.ops[i + 8]
+    assert s.frame.ops[i + 12] < full
+}

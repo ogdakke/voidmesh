@@ -1,0 +1,49 @@
+namespace voidmesh
+
+pub const MIN_ZOOM: f32 = 0.01
+pub const MAX_ZOOM: f32 = 10.0
+
+/// The web's `Viewport`: the world point at the canvas's top-left, and device pixels per world unit.
+@derive(Copy, Eq, Show)
+pub struct Camera {
+    pub offset: Vec2 = Vec2 {}
+    pub zoom: f32 = 1.0
+}
+
+pub fn clamp_zoom(z: f32) -> f32 { z.clamp(MIN_ZOOM, MAX_ZOOM) }
+
+@inline pub fn Camera.world(c: Camera, p: Vec2) -> Vec2 {
+    Vec2 { x: p.x / c.zoom + c.offset.x, y: p.y / c.zoom + c.offset.y }
+}
+
+@inline pub fn Camera.screen(c: Camera, p: Vec2) -> Vec2 {
+    Vec2 { x: (p.x - c.offset.x) * c.zoom, y: (p.y - c.offset.y) * c.zoom }
+}
+
+/// Zoom to `zoom` (clamped) with the world point under `at` staying under it.
+pub fn Camera.zoom_at(c: Camera, at: Vec2, zoom: f32) -> Camera {
+    let z = clamp_zoom(zoom)
+    let w = c.world(at)
+    Camera { offset: Vec2 { x: w.x - at.x / z, y: w.y - at.y / z }, zoom: z }
+}
+
+/// Pan by `d` device pixels: content follows the pointer.
+pub fn Camera.pan(c: Camera, d: Vec2) -> Camera {
+    Camera { offset: Vec2 { x: c.offset.x - d.x / c.zoom, y: c.offset.y - d.y / c.zoom }, ..c }
+}
+
+/// The world box a canvas of `size` device pixels shows.
+pub fn Camera.view(c: Camera, size: Vec2) -> Box2 {
+    Box2.from_rect(c.offset.x, c.offset.y, size.x / c.zoom, size.y / c.zoom)
+}
+
+/// The camera that shows all of `b` in the middle of a canvas of `size`, `margin` pixels in.
+pub fn Camera.fit(b: Box2, size: Vec2, margin: f32) -> Camera {
+    let w = (b.x1 - b.x0).max(1.0)
+    let h = (b.y1 - b.y0).max(1.0)
+    let z = clamp_zoom(((size.x - 2.0 * margin).max(1.0) / w).min((size.y - 2.0 * margin).max(1.0) / h))
+    Camera {
+        offset: Vec2 { x: (b.x0 + b.x1) * 0.5 - size.x * 0.5 / z, y: (b.y0 + b.y1) * 0.5 - size.y * 0.5 / z }
+        zoom: z
+    }
+}

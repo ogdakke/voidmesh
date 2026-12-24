@@ -1,0 +1,419 @@
+/// The canvas's state: entities in z order, the selection, the camera, an ongoing gesture and undo.
+///
+/// Entities sit in one flat `Vec`, in runs of `RUN` with a bounding box each. The renderer culls
+/// by run and hit testing walks runs from the top, so neither needs a second index to keep in
+/// step. What changed since the renderer last looked is one dirty slot range (`take_dirty`), so a
+/// camera move costs it nothing.
+namespace voidmesh
+
+/// Entities a run.
+pub const RUN: u64 = 256
+pub const NO_SLOT: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+pub struct Entity {
+    pub id: u32
+    pub asset: u32
+    /// Index into `Store.params`.
+    pub look: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@inline pub fn Entity.bounds(e: Entity) -> Box2 { Box2.from_rect(e.x, e.y, e.w, e.h) }
+
+@derive(Copy, Eq, Show)
+pub enum Marking { Replace, Add, Subtract }
+
+@derive(Copy, Eq)
+pub struct Marquee { pub area: Box2, pub mode: Marking }
+
+/// Slots `from..to`.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// An undoable edit, as what puts it back and what does it again.
+pub enum Edit {
+    Move { ids: Vec<u32>, by: Vec2 }
+    /// `before[i]` is what `ids[i]` looked like.
+    Restyle { ids: Vec<u32>, before: Vec<u32>, after: Vec<u32> }
+    Insert { from: u64, entities: Vec<Entity> }
+    /// `slots` ascending, as they were before the removal.
+    Remove { slots: Vec<u32>, entities: Vec<Entity> }
+}
+
+pub const UNDO_DEPTH: u64 = 100
+
+pub struct Store {
+    pub entities: Vec<Entity>
+    pub selected: Vec<bool>
+    pub selected_count: u64 = 0
+    pub params: Vec<Params>
+    pub cam: Camera = Camera {}
+    /// A drag moves the selection by this until it ends; positions change once, then.
+    pub drag: Option<Vec2> = .None
+    pub marquee: Option<Marquee> = .None
+    priv slot_of: Vec<u32>
+    priv runs: Vec<Box2>
+    priv stale: Vec<bool>
+    priv dirty: Span = Span { from: 0, to: 0 }
+    priv params_index: Map<u64, u32>
+    priv next_id: u32 = 0
+    priv done: Vec<Edit>
+    priv undone: Vec<Edit>
+}
+
+pub fn Store.new() -> Store {
+    Store { entities: [], selected: [], params: [], slot_of: [], runs: [], stale: [], params_index: Map.new(), done: [], undone: [] }
+}
+
+// ---------------------------------------------------------------- looks
+
+@overflow(wrap) priv fn mix(h: u64, v: u32) -> u64 { (h ^ v.to_u64()) * 0x0000_0100_0000_01b3 }
+priv fn mix_f(h: u64, v: f32) -> u64 { mix(h, v.to_bits()) }
+priv fn mix_b(h: u64, v: bool) -> u64 { mix(h, if v { 1 } else { 0 }) }
+
+priv fn params_hash(p: Params) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let shader: u32 = match p.shader { .Halftone => 0, .Blobs => 1, .Melt => 2, .Dithering => 3, .Ascii => 4, .Glass => 5, .Glitch => 6 }
+    let shape: u32 = match p.shape { .Circle => 0, .Square => 1, .RectV => 2 }
+    let ints: [u32; 6] = [shader, shape, p.dither_kind, p.ascii_kind, p.glass_kind, p.glitch_kind]
+    for v in ints { h = mix(h, v) }
+    let flags: [bool; 9] = [p.preserve_colors, p.reverse_palette, p.show_original, p.ascii_invert, p.post, p.grain, p.bloom, p.chroma, p.time_autoplay]
+    for v in flags { h = mix_b(h, v) }
+    let floats: [f32; 23] = [
+        p.size, p.scale, p.intensity, p.eagerness, p.glass_angle, p.caustic, p.frostiness, p.highlight, p.dispersion, p.flow, p.glitch_angle,
+        p.brightness, p.contrast, p.saturation, p.blur, p.grain_size, p.grain_intensity,
+        p.bloom_threshold, p.bloom_intensity, p.bloom_radius, p.bloom_softness, p.chroma_offset, p.time,
+    ]
+    for v in floats { h = mix_f(h, v) }
+    h = mix(h, p.palette.len)
+    for i in 0..p.palette.len.to_u64() { h = mix(h, p.palette.rgb[i]) }
+    h
+}
+
+/// The index of `p`, equal parameters sharing one. Entities with the same media and look then
+/// share one processed texture.
+@overflow(wrap)
+pub fn Store.look(mut s: Store, p: Params) -> u32 {
+    let h = params_hash(p)
+    while s.params_index.lookup(h) is .Some(i) {
+        if s.params[i.to_u64()] == p { return i }
+        h += 1
+    }
+    let i = s.params.len().to_u32()
+    s.params.push(p)
+    s.params_index.insert(h, i)
+    i
+}
+
+// ---------------------------------------------------------------- change tracking
+
+priv fn Store.touch(mut s: Store, slot: u64) {
+    s.stale[slot / RUN] = true
+    s.mark(slot, slot + 1)
+}
+
+priv fn Store.mark(mut s: Store, from: u64, to: u64) {
+    if from >= to { return }
+    s.dirty = if s.dirty.from == s.dirty.to { Span { from, to } } else { Span { from: std.num.min(s.dirty.from, from), to: std.num.max(s.dirty.to, to) } }
+}
+
+/// Membership or order changed from `slot` on.
+priv fn Store.reindex(mut s: Store, slot: u64) {
+    let n = s.entities.len()
+    for i in slot..n { s.slot_of[s.entities[i].id.to_u64()] = i.to_u32() }
+    let runs = (n + RUN - 1) / RUN
+    s.runs.truncate(runs)
+    s.stale.truncate(runs)
+    while s.runs.len() < runs {
+        s.runs.push(EMPTY_BOX)
+        s.stale.push(true)
+    }
+    for r in (slot / RUN)..runs { s.stale[r] = true }
+    s.dirty.to = std.num.min(s.dirty.to, n)
+    s.dirty.from = std.num.min(s.dirty.from, s.dirty.to)
+    s.mark(std.num.min(slot, n), n)
+}
+
+/// The slots changed since the last call, as one range; empty when nothing did.
+pub fn Store.take_dirty(mut s: Store) -> Span {
+    let d = s.dirty
+    s.dirty = Span { from: 0, to: 0 }
+    d
+}
+
+/// Bring the runs' boxes up to date.
+pub fn Store.refresh(mut s: Store) {
+    let n = s.entities.len()
+    for r in 0..s.runs.len() {
+        if !s.stale[r] { continue }
+        s.stale[r] = false
+        let b = EMPTY_BOX
+        for i in (r * RUN)..std.num.min((r + 1) * RUN, n) { b = b.join(s.entities[i].bounds()) }
+        s.runs[r] = b
+    }
+}
+
+/// Run `r`'s box, as of the last `refresh`.
+@inline pub fn Store.run_box(s: Store, r: u64) -> Box2 { s.runs[r] }
+@inline pub fn Store.run_count(s: Store) -> u64 { s.runs.len() }
+
+pub fn Store.slot(s: Store, id: u32) -> Option<u64> {
+    if id.to_u64() >= s.slot_of.len() || s.slot_of[id.to_u64()] == NO_SLOT { return .None }
+    .Some(s.slot_of[id.to_u64()].to_u64())
+}
+
+/// Everything's box, or `.None` on an empty canvas.
+pub fn Store.bounds(mut s: Store) -> Option<Box2> {
+    if s.entities.is_empty() { return .None }
+    s.refresh()
+    let b = EMPTY_BOX
+    for r in s.runs { b = b.join(r) }
+    .Some(b)
+}
+
+// ---------------------------------------------------------------- edits
+
+priv fn Store.record(mut s: Store, move e: Edit) {
+    s.undone.clear()
+    if s.done.len() == UNDO_DEPTH { s.done.drop_front(1) }
+    s.done.push(move e)
+}
+
+/// Add `items` on top, with fresh ids; the first one's id.
+pub fn Store.add(mut s: Store, move items: Vec<Entity>) -> u32 {
+    let first = s.next_id
+    let from = s.entities.len()
+    for e in mut items {
+        e.id = s.next_id
+        s.next_id += 1
+        s.slot_of.push(NO_SLOT)
+    }
+    s.insert_at(from, items)
+    s.record(.Insert { from, entities: move items })
+    first
+}
+
+priv fn Store.insert_at(mut s: Store, from: u64, items: Vec<Entity>) {
+    s.entities.append_copy(items)
+    for _ in 0..items.len() { s.selected.push(false) }
+    s.reindex(from)
+}
+
+priv fn Store.drop_slots(mut s: Store, slots: Vec<u32>) {
+    if slots.is_empty() { return }
+    let first = slots[0].to_u64()
+    let at = first
+    let next: u64 = 0
+    for i in first..s.entities.len() {
+        if next < slots.len() && slots[next].to_u64() == i {
+            next += 1
+            s.slot_of[s.entities[i].id.to_u64()] = NO_SLOT
+            if s.selected[i] { s.selected_count -= 1 }
+            continue
+        }
+        s.entities[at] = s.entities[i]
+        s.selected[at] = s.selected[i]
+        at += 1
+    }
+    s.entities.truncate(at)
+    s.selected.truncate(at)
+    s.reindex(first)
+}
+
+/// Put `items` back at `slots`, ascending.
+priv fn Store.restore_slots(mut s: Store, slots: Vec<u32>, items: Vec<Entity>) {
+    if slots.is_empty() { return }
+    let old = s.entities.len()
+    let n = old + slots.len()
+    let first = slots[0].to_u64()
+    s.entities.append_copy(items)
+    for _ in 0..items.len() { s.selected.push(false) }
+    // From the top down, so nothing is overwritten before it moves.
+    let from = old
+    let left = slots.len()
+    let to = n
+    while left > 0 {
+        to -= 1
+        if slots[left - 1].to_u64() == to {
+            left -= 1
+            s.entities[to] = items[left]
+            s.selected[to] = false
+        } else {
+            from -= 1
+            s.entities[to] = s.entities[from]
+            s.selected[to] = s.selected[from]
+        }
+    }
+    s.reindex(first)
+}
+
+/// Selected entities' ids, in z order.
+pub fn Store.selection(s: Store) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.selected_count)
+    if s.selected_count == 0 { return out }
+    for i in 0..s.entities.len() {
+        if s.selected[i] { out.push(s.entities[i].id) }
+    }
+    out
+}
+
+pub fn Store.remove_selected(mut s: Store) {
+    if s.selected_count == 0 { return }
+    let slots = Vec.with_capacity<u32>(s.selected_count)
+    let gone = Vec.with_capacity<Entity>(s.selected_count)
+    for i in 0..s.entities.len() {
+        if s.selected[i] {
+            slots.push(i.to_u32())
+            gone.push(s.entities[i])
+        }
+    }
+    s.drop_slots(slots)
+    s.record(.Remove { slots: move slots, entities: move gone })
+}
+
+priv fn Store.shift(mut s: Store, ids: Vec<u32>, by: Vec2) {
+    for id in ids {
+        let .Some(i) = s.slot(id) else { continue }
+        s.entities[i].x += by.x
+        s.entities[i].y += by.y
+        s.touch(i)
+    }
+}
+
+pub fn Store.move_selected(mut s: Store, by: Vec2) {
+    if s.selected_count == 0 || (by.x == 0.0 && by.y == 0.0) { return }
+    let ids = s.selection()
+    s.shift(ids, by)
+    s.record(.Move { ids: move ids, by })
+}
+
+priv fn Store.set_looks(mut s: Store, ids: Vec<u32>, looks: Vec<u32>) {
+    for k in 0..ids.len() {
+        let .Some(i) = s.slot(ids[k]) else { continue }
+        if s.entities[i].look == looks[k] { continue }
+        s.entities[i].look = looks[k]
+        s.mark(i, i + 1)
+    }
+}
+
+/// Change the look of every selected entity with `f`: one edit, however many there are.
+pub fn Store.restyle_selected(mut s: Store, f: (mut Params) -> ()) {
+    let ids = s.selection()
+    if ids.is_empty() { return }
+    let before = Vec.with_capacity<u32>(ids.len())
+    let after = Vec.with_capacity<u32>(ids.len())
+    // Most of a selection shares a few looks: work each one out once.
+    let known: Map<u32, u32> = Map.new()
+    for id in ids {
+        let .Some(i) = s.slot(id) else { continue }
+        let old = s.entities[i].look
+        before.push(old)
+        let new = match known.lookup(old) {
+            .Some(l) => l
+            .None => {
+                let p = s.params[old.to_u64()]
+                f(mut p)
+                let l = s.look(p)
+                known.insert(old, l)
+                l
+            }
+        }
+        after.push(new)
+    }
+    s.set_looks(ids, after)
+    s.record(.Restyle { ids: move ids, before: move before, after: move after })
+}
+
+/// Change one entity's look.
+pub fn Store.restyle(mut s: Store, id: u32, look: u32) {
+    let .Some(i) = s.slot(id) else { return }
+    let before = s.entities[i].look
+    s.set_looks([id], [look])
+    s.record(.Restyle { ids: [id], before: [before], after: [look] })
+}
+
+pub fn Store.undo(mut s: Store) -> bool {
+    let .Some(e) = s.done.try_pop() else { return false }
+    match e {
+        .Move { ids, by } => s.shift(ids, Vec2 { x: -by.x, y: -by.y })
+        .Restyle { ids, before, .. } => s.set_looks(ids, before)
+        .Insert { from, entities } => {
+            let slots = Vec.from_fn(entities.len()) { i => (from + i).to_u32() }
+            s.drop_slots(slots)
+        }
+        .Remove { slots, entities } => s.restore_slots(slots, entities)
+    }
+    s.undone.push(move e)
+    true
+}
+
+pub fn Store.redo(mut s: Store) -> bool {
+    let .Some(e) = s.undone.try_pop() else { return false }
+    match e {
+        .Move { ids, by } => s.shift(ids, by)
+        .Restyle { ids, after, .. } => s.set_looks(ids, after)
+        .Insert { from, entities } => s.insert_at(from, entities)
+        .Remove { slots, .. } => s.drop_slots(slots)
+    }
+    s.done.push(move e)
+    true
+}
+
+// ---------------------------------------------------------------- selection and picking
+
+pub fn Store.select(mut s: Store, slot: u64, on: bool) {
+    if s.selected[slot] == on { return }
+    s.selected[slot] = on
+    if on { s.selected_count += 1 } else { s.selected_count -= 1 }
+    s.mark(slot, slot + 1)
+}
+
+pub fn Store.select_all(mut s: Store, on: bool) {
+    if !on && s.selected_count == 0 { return }
+    for i in 0..s.entities.len() { s.select(i, on) }
+}
+
+/// The topmost entity at world point `p` that `solid` accepts (alpha picking), as its slot.
+pub fn Store.hit(mut s: Store, p: Vec2, solid: (Entity, Vec2) -> bool) -> Option<u64> {
+    s.refresh()
+    let r = s.runs.len()
+    while r > 0 {
+        r -= 1
+        if !s.runs[r].has(p) { continue }
+        let i = std.num.min((r + 1) * RUN, s.entities.len())
+        while i > r * RUN {
+            i -= 1
+            let e = s.entities[i]
+            if !e.bounds().has(p) { continue }
+            let uv = Vec2 { x: (p.x - e.x) / e.w.max(0.000001), y: (p.y - e.y) / e.h.max(0.000001) }
+            if solid(e, uv) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Settle an open marquee into the selection. While it's open the renderer works out what it
+/// covers, so nothing here runs a frame.
+pub fn Store.finish_marquee(mut s: Store) {
+    let .Some(m) = s.marquee else { return }
+    s.marquee = .None
+    s.refresh()
+    if m.mode == .Replace { s.select_all(false) }
+    let on = m.mode != .Subtract
+    for r in 0..s.runs.len() {
+        if !s.runs[r].hits(m.area) { continue }
+        for i in (r * RUN)..std.num.min((r + 1) * RUN, s.entities.len()) {
+            if s.entities[i].bounds().hits(m.area) { s.select(i, on) }
+        }
+    }
+}
+
+pub fn Store.finish_drag(mut s: Store) {
+    let .Some(by) = s.drag else { return }
+    s.drag = .None
+    s.move_selected(by)
+}

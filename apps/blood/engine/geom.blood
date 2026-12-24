@@ -1,0 +1,39 @@
+namespace voidmesh
+
+@derive(Copy, Eq, Show)
+pub struct Vec2 { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+/// An axis-aligned box by its corners.
+@derive(Copy, Eq, Show)
+pub struct Box2 { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+/// Holds nothing: any `join` replaces it.
+pub const EMPTY_BOX: Box2 = Box2 { x0: std.f32.INFINITY, y0: std.f32.INFINITY, x1: std.f32.NEG_INFINITY, y1: std.f32.NEG_INFINITY }
+
+@inline pub fn Box2.from_rect(x: f32, y: f32, w: f32, h: f32) -> Box2 { Box2 { x0: x, y0: y, x1: x + w, y1: y + h } }
+
+/// The box between two corners given in any order.
+pub fn Box2.between(a: Vec2, b: Vec2) -> Box2 {
+    Box2 { x0: a.x.min(b.x), y0: a.y.min(b.y), x1: a.x.max(b.x), y1: a.y.max(b.y) }
+}
+
+/// Touching edges count, as the web's `boundsIntersect`.
+@inline pub fn Box2.hits(a: Box2, b: Box2) -> bool {
+    !(a.x1 < b.x0 || b.x1 < a.x0 || a.y1 < b.y0 || b.y1 < a.y0)
+}
+
+@inline pub fn Box2.holds(a: Box2, b: Box2) -> bool {
+    a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1
+}
+
+@inline pub fn Box2.has(a: Box2, p: Vec2) -> bool {
+    p.x >= a.x0 && p.x <= a.x1 && p.y >= a.y0 && p.y <= a.y1
+}
+
+@inline pub fn Box2.join(a: Box2, b: Box2) -> Box2 {
+    Box2 { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
+}
+
+@inline pub fn Box2.shift(a: Box2, d: Vec2) -> Box2 {
+    Box2 { x0: a.x0 + d.x, y0: a.y0 + d.y, x1: a.x1 + d.x, y1: a.y1 + d.y }
+}
