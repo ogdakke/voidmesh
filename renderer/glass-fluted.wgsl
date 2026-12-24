@@ -115,5 +115,5 @@ fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
   // Apply: caustic is a multiplier (content-dependent), fresnel is a tiny additive glint
   let result = vec3f(colorR, colorG, colorB) * caustic + fresnel;
 
-  return vec4f(clamp(result, vec3f(0.0), vec3f(1.0)), colorA);
+  return vec4f(clamp(result, vec3f(0.0), vec3f(1.0)) * colorA, colorA);
 }

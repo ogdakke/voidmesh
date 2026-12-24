@@ -914,6 +914,29 @@ describe("CompositionPass instancing", () => {
     releaseImageEntity(fourth);
   });
 
+  test("marks effect output as premultiplied, and a source shown as it is as straight", () => {
+    const { device } = createDevice();
+    const pass = createPass(device);
+    const effect = createTestEntity({ id: "effect-output" });
+    const original = cloneImageEntity(effect, "original", { x: 20, y: 0 });
+    effect.shaderParams = { ...effect.shaderParams, showOriginal: false };
+    original.shaderParams = { ...original.shaderParams, showOriginal: true };
+
+    pass.prepareFullSceneBatch({
+      ...createFullSceneKey(createTexture(), 2),
+      entities: [effect, original],
+      selectedEntityIds: new Set(),
+    });
+
+    const uints = new Uint32Array(device.queue.writeBuffer.mock.calls[0]![2] as ArrayBuffer);
+    expect(uints[4]! & (1 << 29)).not.toBe(0);
+    expect(uints[10]! & (1 << 29)).toBe(0);
+
+    pass.destroy();
+    releaseImageEntity(effect);
+    releaseImageEntity(original);
+  });
+
   test("persists selection and debug flags without splitting the full-scene batch", () => {
     const { device } = createDevice();
     const pass = createPass(device);
