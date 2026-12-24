@@ -29,6 +29,12 @@ export interface EntityTexturePipelineOptions {
   onImmutableSourceUpload?: (texture: GPUTexture, encoder: GPUCommandEncoder) => void;
 }
 
+/**
+ * Finished effect images are kept per entity, so they are stored in 8 bits like their sources.
+ * Effects are still worked out in the intermediate format and rounded only when stored.
+ */
+const PROCESSED_TEXTURE_FORMAT: GPUTextureFormat = "rgba8unorm";
+
 interface CachedEntityTexture {
   key: string;
   texture: GPUTexture;
@@ -164,6 +170,7 @@ export class EntityTexturePipeline {
     this.#onTextureEvicted = options.onTextureEvicted;
     this.#onImmutableSourceUpload = options.onImmutableSourceUpload;
     this.#runtime = new EntityShaderRuntime({
+      outputFormat: PROCESSED_TEXTURE_FORMAT,
       device: options.device,
       colorConfig: options.colorConfig,
       texturePool: options.texturePool,
@@ -433,7 +440,7 @@ export class EntityTexturePipeline {
       outputTexture = this.#device.createTexture({
         label: `Entity ${entity.id} processed texture`,
         size: [width, height],
-        format: this.#colorConfig.intermediateFormat,
+        format: PROCESSED_TEXTURE_FORMAT,
         usage: outputUsage,
       });
       this.#processedTextureAllocations++;
@@ -469,7 +476,7 @@ export class EntityTexturePipeline {
         cachedTexture?.compositionSource ??
         recycledTexture?.compositionSource ??
         ({ kind: "texture", texture: outputTexture } as const),
-      byteSize: getTextureByteSize(width, height, this.#colorConfig.intermediateFormat),
+      byteSize: getTextureByteSize(width, height, PROCESSED_TEXTURE_FORMAT),
       lastUsedFrame: this.#currentFrame,
       contentRevision,
       asset: needsContinuousShaderRender ? null : getSharedImageAsset(entity),

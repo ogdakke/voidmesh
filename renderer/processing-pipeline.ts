@@ -120,6 +120,8 @@ function createExternalTextureShaderSource(
 export class ProcessingPipeline {
   #device: GPUDevice;
   #intermediateFormat: GPUTextureFormat;
+  #outputFormat: GPUTextureFormat;
+  #postProcessOutputPipeline: GPURenderPipeline | null = null;
   #supportsP3: boolean;
 
   // Adjustments (pre-processing) pipeline
@@ -236,9 +238,11 @@ export class ProcessingPipeline {
     intermediateFormat: GPUTextureFormat,
     supportsP3: boolean,
     textureBudgetBytes = config.rendering.processingTextureBudgetBytes,
+    outputFormat = intermediateFormat,
   ) {
     this.#device = device;
     this.#intermediateFormat = intermediateFormat;
+    this.#outputFormat = outputFormat;
     this.#supportsP3 = supportsP3;
     this.#textureCacheBudget = new ByteBudgetCache(textureBudgetBytes);
   }
@@ -745,22 +749,25 @@ export class ProcessingPipeline {
       bindGroupLayouts: [this.#postProcessBindGroupLayout],
     });
 
-    this.#postProcessPipeline = this.#device.createRenderPipeline({
-      label: "Post-process pipeline",
-      layout: pipelineLayout,
-      vertex: {
-        module: shaderModule,
-        entryPoint: "vs_main",
-      },
-      fragment: {
-        module: shaderModule,
-        entryPoint: "fs_main",
-        targets: [{ format: this.#intermediateFormat }],
-      },
-      primitive: {
-        topology: "triangle-list",
-      },
-    });
+    const createPipeline = (format: GPUTextureFormat) =>
+      this.#device.createRenderPipeline({
+        label: "Post-process pipeline",
+        layout: pipelineLayout,
+        vertex: {
+          module: shaderModule,
+          entryPoint: "vs_main",
+        },
+        fragment: {
+          module: shaderModule,
+          entryPoint: "fs_main",
+          targets: [{ format }],
+        },
+        primitive: {
+          topology: "triangle-list",
+        },
+      });
+    this.#postProcessPipeline = createPipeline(this.#intermediateFormat);
+    this.#postProcessOutputPipeline = createPipeline(this.#outputFormat);
   }
 
   /**
@@ -2275,7 +2282,11 @@ export class ProcessingPipeline {
       ],
     });
 
-    pass.setPipeline(this.#postProcessPipeline);
+    pass.setPipeline(
+      outputTexture.format === this.#outputFormat
+        ? this.#postProcessOutputPipeline!
+        : this.#postProcessPipeline,
+    );
     pass.setBindGroup(0, bindGroup);
     pass.draw(3);
     pass.end();

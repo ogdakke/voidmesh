@@ -80,12 +80,9 @@ export class GlassShader extends ShaderPass {
     return glassFrostedSource;
   }
 
-  override async initialize(): Promise<void> {
+  override createPipelines(): void {
     // Frosted pipeline (default, stored in this.pipeline via base class)
-    this.bindGroupLayout = this.createBindGroupLayout();
-    this.pipeline = this.createPipeline();
-    this.externalBindGroupLayout = this.createExternalBindGroupLayout();
-    this.externalPipeline = this.createExternalPipeline();
+    super.createPipelines();
 
     // Fluted pipeline (separate render pipeline, same bind group layout)
     const flutedModule = this.ctx.device.createShaderModule({
@@ -103,7 +100,7 @@ export class GlassShader extends ShaderPass {
       fragment: {
         module: flutedModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.ctx.intermediateFormat }],
+        targets: [{ format: this.ctx.targetFormat }],
       },
       primitive: { topology: "triangle-list" },
     });
@@ -122,7 +119,7 @@ export class GlassShader extends ShaderPass {
       fragment: {
         module: externalFlutedModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.ctx.intermediateFormat }],
+        targets: [{ format: this.ctx.targetFormat }],
       },
       primitive: { topology: "triangle-list" },
     });
@@ -143,7 +140,7 @@ export class GlassShader extends ShaderPass {
       fragment: {
         module: flowingModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.ctx.intermediateFormat }],
+        targets: [{ format: this.ctx.targetFormat }],
       },
       primitive: { topology: "triangle-list" },
     });
@@ -162,7 +159,7 @@ export class GlassShader extends ShaderPass {
       fragment: {
         module: externalFlowingModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.ctx.intermediateFormat }],
+        targets: [{ format: this.ctx.targetFormat }],
       },
       primitive: { topology: "triangle-list" },
     });
@@ -185,7 +182,7 @@ export class GlassShader extends ShaderPass {
         fragment: {
           module: flowingImmediateModule,
           entryPoint: "fs_main",
-          targets: [{ format: this.ctx.intermediateFormat }],
+          targets: [{ format: this.ctx.targetFormat }],
         },
         primitive: { topology: "triangle-list" },
       });
@@ -206,7 +203,7 @@ export class GlassShader extends ShaderPass {
         fragment: {
           module: externalFlowingImmediateModule,
           entryPoint: "fs_main",
-          targets: [{ format: this.ctx.intermediateFormat }],
+          targets: [{ format: this.ctx.targetFormat }],
         },
         primitive: { topology: "triangle-list" },
       });

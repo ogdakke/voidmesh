@@ -26,6 +26,11 @@ export interface EntityShaderRuntimeOptions {
   device: GPUDevice;
   colorConfig: GpuColorConfig;
   texturePool: TexturePool | null;
+  /**
+   * Format of the outputs this runtime's owner keeps, when it isn't the intermediate one.
+   * `encode` still takes outputs in the intermediate format, which exports use.
+   */
+  outputFormat?: GPUTextureFormat | undefined;
   onEntityError?: ((entityId: string, error: string) => void) | undefined;
 }
 
@@ -33,14 +38,25 @@ export type EntityShaderSource =
   | { kind: "texture"; texture: GPUTexture }
   | ({ kind: "external" } & ExternalTextureSource);
 
+/** The passes that can write an effect's final output, built for one texture format. */
+interface OutputPasses {
+  format: GPUTextureFormat;
+  shaders: ShaderRegistry;
+  alphaMask: AlphaMaskPass;
+}
+
 export class EntityShaderRuntime {
   #device: GPUDevice;
   #colorConfig: GpuColorConfig;
   #texturePool: TexturePool | null;
-  #shaderRegistry = new ShaderRegistry();
+  /**
+   * Passes for the output format, then for the intermediate format when that differs. Only
+   * effects with a later pass (alpha mask, post-processing) draw to the intermediate format,
+   * so those pipelines are built on first use instead of doubling startup.
+   */
+  #outputPasses: OutputPasses[];
   #processingPipeline: ProcessingPipeline;
   #passthroughCopyPass: CopyPass;
-  #alphaMaskPass: AlphaMaskPass;
   #sampler: GPUSampler;
   #uniformData = new ArrayBuffer(config.rendering.ditheringUniformSize);
   #floatView = new Float32Array(this.#uniformData);
@@ -80,7 +96,7 @@ export class EntityShaderRuntime {
       releaseTexture: (texture, width, height, usage) => {
         this.#releaseTexture(texture, width, height, usage);
       },
-      intermediateFormat: this.#colorConfig.intermediateFormat,
+      targetFormat: this.#colorConfig.intermediateFormat,
       supportsP3: this.#colorConfig.supportsP3,
       supportsImmediates: supportsShaderImmediates(),
     };
@@ -88,13 +104,27 @@ export class EntityShaderRuntime {
       this.#device,
       this.#colorConfig.intermediateFormat,
       this.#colorConfig.supportsP3,
+      config.rendering.processingTextureBudgetBytes,
+      options.outputFormat,
     );
     this.#passthroughCopyPass = new CopyPass(
       this.#device,
       this.#colorConfig.intermediateFormat,
       CopyAlpha.premultiply,
     );
-    this.#alphaMaskPass = new AlphaMaskPass(this.#device, this.#colorConfig.intermediateFormat);
+    const { intermediateFormat } = this.#colorConfig;
+    const formats = new Set([options.outputFormat ?? intermediateFormat, intermediateFormat]);
+    this.#outputPasses = Array.from(formats, (format) => ({
+      format,
+      shaders: new ShaderRegistry(),
+      alphaMask: new AlphaMaskPass(this.#device, format),
+    }));
+  }
+
+  #passesFor({ format }: GPUTexture): OutputPasses {
+    const passes = this.#outputPasses.find((candidate) => candidate.format === format);
+    if (!passes) throw new Error(`Effects cannot write to ${format} textures`);
+    return passes;
   }
 
   get passthroughCopyPass(): CopyPass {
@@ -108,27 +138,44 @@ export class EntityShaderRuntime {
   async initialize(): Promise<void> {
     if (this.#initialized) return;
 
-    const asciiShader = new AsciiShader(this.#shaderContext);
+    await Promise.all(
+      this.#outputPasses.map(({ format, shaders }, index) =>
+        this.#registerShaders(shaders, { ...this.#shaderContext, targetFormat: format }, index > 0),
+      ),
+    );
+    this.#processingPipeline.initialize();
+    this.#initialized = true;
+  }
+
+  async #registerShaders(
+    registry: ShaderRegistry,
+    context: ShaderContext,
+    deferPipelines: boolean,
+  ): Promise<void> {
+    const asciiShader = new AsciiShader(context);
     asciiShader.onEntityError = this.#onEntityError;
     const shaders = [
-      [ShaderType.halftone, new HalftoneShader(this.#shaderContext)] as const,
-      [ShaderType.print, new HalftoneShader(this.#shaderContext)] as const,
-      [ShaderType.blobs, new BlobsShader(this.#shaderContext)] as const,
-      [ShaderType.melt, new MeltShader(this.#shaderContext)] as const,
-      [ShaderType.glass, new GlassShader(this.#shaderContext)] as const,
-      [ShaderType.glitch, new GlitchShader(this.#shaderContext)] as const,
+      [ShaderType.halftone, new HalftoneShader(context)] as const,
+      [ShaderType.print, new HalftoneShader(context)] as const,
+      [ShaderType.blobs, new BlobsShader(context)] as const,
+      [ShaderType.melt, new MeltShader(context)] as const,
+      [ShaderType.glass, new GlassShader(context)] as const,
+      [ShaderType.glitch, new GlitchShader(context)] as const,
       [ShaderType.ascii, asciiShader] as const,
-      [ShaderType.dithering, new DitheringShader(this.#shaderContext)] as const,
+      [ShaderType.dithering, new DitheringShader(context)] as const,
     ];
 
     await Promise.all(
       shaders.map(async ([type, pass]) => {
+        if (deferPipelines) {
+          await pass.loadResources();
+          registry.registerDeferred(type, pass);
+          return;
+        }
         await pass.initialize();
-        this.#shaderRegistry.register(type, pass);
+        registry.register(type, pass);
       }),
     );
-    this.#processingPipeline.initialize();
-    this.#initialized = true;
   }
 
   encode(params: {
@@ -218,7 +265,11 @@ export class EntityShaderRuntime {
     let pipelineOutputTexture = outputTexture;
     let alphaMaskIntermediateTexture: GPUTexture | null = null;
     let postProcessIntermediateTexture: GPUTexture | null = null;
-    const reuseOutputTextureForPostProcessSource = postProcessEnabled && applySourceAlphaMask;
+    // Post-processing works on the effect before it is rounded to a smaller output format.
+    const reuseOutputTextureForPostProcessSource =
+      postProcessEnabled &&
+      applySourceAlphaMask &&
+      outputTexture.format === this.#colorConfig.intermediateFormat;
 
     if (applySourceAlphaMask) {
       alphaMaskIntermediateTexture = this.#acquireTexture(
@@ -246,7 +297,7 @@ export class EntityShaderRuntime {
     }
 
     if (shaderSource.kind === "external") {
-      this.#shaderRegistry.applyShaderExternal(
+      this.#passesFor(mainShaderOutputTexture).shaders.applyShaderExternal(
         entity,
         shaderSource,
         mainShaderOutputTexture,
@@ -254,7 +305,7 @@ export class EntityShaderRuntime {
         outputRegion,
       );
     } else {
-      this.#shaderRegistry.applyShader(
+      this.#passesFor(mainShaderOutputTexture).shaders.applyShader(
         entity,
         shaderSource.texture,
         mainShaderOutputTexture,
@@ -284,7 +335,7 @@ export class EntityShaderRuntime {
     }
 
     if (alphaMaskIntermediateTexture) {
-      this.#alphaMaskPass.encode(
+      this.#passesFor(outputTexture).alphaMask.encode(
         encoder,
         alphaMaskIntermediateTexture,
         source,
@@ -334,16 +385,18 @@ export class EntityShaderRuntime {
   }
 
   needsContinuousRender(entity: EffectShaderSettings): boolean {
-    return this.#shaderRegistry.get(entity.shaderType)?.needsContinuousRender(entity) ?? false;
+    return (
+      this.#outputPasses[0]!.shaders.get(entity.shaderType)?.needsContinuousRender(entity) ?? false
+    );
   }
 
   beginFrame(): void {
-    this.#shaderRegistry.beginFrame();
+    for (const { shaders } of this.#outputPasses) shaders.beginFrame();
     this.#processingPipeline.beginFrame();
   }
 
   removeEntity(entityId: string): void {
-    this.#shaderRegistry.removeEntity(entityId);
+    for (const { shaders } of this.#outputPasses) shaders.removeEntity(entityId);
     this.#processingPipeline.removeEntity(entityId);
   }
 
@@ -352,14 +405,15 @@ export class EntityShaderRuntime {
   }
 
   removeGlassEntity(entityId: string): void {
-    const glassShader = this.#shaderRegistry.get(ShaderType.glass) as GlassShader | undefined;
-    glassShader?.removeEntity(entityId);
+    for (const { shaders } of this.#outputPasses) {
+      shaders.get(ShaderType.glass)?.removeEntity(entityId);
+    }
   }
 
   destroy(): void {
     this.flushTextureReleases();
     this.#passthroughCopyPass.destroy();
-    this.#shaderRegistry.destroy();
+    for (const { shaders } of this.#outputPasses) shaders.destroy();
     this.#processingPipeline.destroy();
   }
 }

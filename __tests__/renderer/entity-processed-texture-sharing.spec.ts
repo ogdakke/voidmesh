@@ -106,6 +106,9 @@ describe("EntityTexturePipeline processed image sharing", () => {
     expect(firstResult).toEqual({ kind: "texture", texture: processedTexture });
     expect(secondResult).toEqual(firstResult);
     expect(device.createTexture).toHaveBeenCalledTimes(2);
+    expect(device.createTexture).toHaveBeenLastCalledWith(
+      expect.objectContaining({ format: "rgba8unorm" }),
+    );
     expect(pipeline.getResidencyStats()).toMatchObject({
       sourceTextureCount: 1,
       processedTextureCount: 1,
