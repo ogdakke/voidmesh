@@ -1,20 +1,14 @@
-import { applyPalette, quantize } from "gifenc";
+import { applyPalette } from "gifenc";
 import { floydSteinbergDither } from "./floyd-steinberg.ts";
+import { quantizeColors, type GifPalette } from "./gif-palette.ts";
 
-export type GifPalette = [number, number, number][];
+export type { GifPalette };
 
 export function buildGifPaletteFromPixels(
-  pixelFrames: readonly Uint8ClampedArray[] | readonly Uint8ClampedArray<ArrayBuffer>[],
+  pixelFrames: readonly Uint8ClampedArray[],
   maxColors: number,
 ): GifPalette {
-  const byteLength = pixelFrames.reduce((sum, pixels) => sum + pixels.byteLength, 0);
-  const combined = new Uint8Array(byteLength);
-  let offset = 0;
-  for (const pixels of pixelFrames) {
-    combined.set(pixels, offset);
-    offset += pixels.byteLength;
-  }
-  return quantize(combined, maxColors);
+  return quantizeColors(pixelFrames, maxColors);
 }
 
 export function mapGifFrameToPalette(params: {
