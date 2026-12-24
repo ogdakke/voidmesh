@@ -16,6 +16,7 @@ WebGPU effect passes and WGSL for dithering, halftone (and print, which shares i
 - Keep texture sampling in uniform control flow. Do not call `textureSample` from per-pixel divergent branches; use unconditional samples, `textureLoad`, or split passes.
 - Preserve source alpha and the configured GPU color format.
 - Sources have straight alpha; every effect output is premultiplied. Composition and image export divide it back out.
+- Work in the intermediate format; round to 8 bits only in the pass that writes an entity's finished image. A pass's pipelines must match the format of the texture it writes.
 - LOD changes may alter output size but not authored-space meaning. Scale spatial parameters from render size where required.
 - Destroy pass-owned GPU resources during cleanup.
 

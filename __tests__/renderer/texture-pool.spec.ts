@@ -70,10 +70,24 @@ describe("TexturePool byte budget", () => {
     expect(textures[0]!.destroy).toHaveBeenCalledOnce();
     expect(pool.getStats().textureCount).toBe(4);
   });
+
+  test("keeps formats apart", () => {
+    const small = createTexture("rgba8unorm");
+    const device = createDevice();
+    const pool = new TexturePool(device, "rgba16float", 1_000_000);
+
+    pool.release(small, 10, 10, 1);
+    expect(pool.getStats().residentBytes).toBe(400);
+    expect(pool.acquire(10, 10, 1)).not.toBe(small);
+    expect(device.createTexture).toHaveBeenCalledWith(
+      expect.objectContaining({ format: "rgba16float" }),
+    );
+    expect(pool.acquire(10, 10, 1, undefined, "rgba8unorm")).toBe(small);
+  });
 });
 
-function createTexture(): GPUTexture {
-  return { destroy: vi.fn<() => void>() } as unknown as GPUTexture;
+function createTexture(format: GPUTextureFormat = "rgba16float"): GPUTexture {
+  return { format, destroy: vi.fn<() => void>() } as unknown as GPUTexture;
 }
 
 function createDevice(): GPUDevice {

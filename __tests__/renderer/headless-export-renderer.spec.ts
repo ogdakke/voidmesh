@@ -137,6 +137,7 @@ describe("HeadlessExportRenderer", () => {
 
 function createTexture(): GPUTexture {
   return {
+    format: "rgba16float",
     createView: vi.fn<GPUTexture["createView"]>(() => ({}) as GPUTextureView),
     destroy: vi.fn<GPUTexture["destroy"]>(),
     height: 64,

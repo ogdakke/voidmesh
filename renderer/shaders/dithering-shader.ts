@@ -45,6 +45,14 @@ function createExternalComputeShaderSource(source: string): string {
   return rewritten;
 }
 
+async function assertCompiles(module: GPUShaderModule, name: string): Promise<void> {
+  const { messages } = await module.getCompilationInfo();
+  const errors = messages.filter((message) => message.type === "error");
+  if (errors.length === 0) return;
+  const details = errors.map((error) => `Line ${error.lineNum}: ${error.message}`).join("\n");
+  throw new Error(`${name} compilation failed:\n${details}`);
+}
+
 export class DitheringShader extends ShaderPass {
   // Compute pipeline for error diffusion
   #computePipeline: GPUComputePipeline | null = null;
@@ -69,16 +77,30 @@ export class DitheringShader extends ShaderPass {
 
   override async initialize(): Promise<void> {
     // Fragment pipeline (ordered dithering) - from base class
-    this.bindGroupLayout = this.createBindGroupLayout();
-    this.pipeline = this.createPipeline();
-    this.externalBindGroupLayout = this.createExternalBindGroupLayout();
-    this.externalPipeline = this.createExternalPipeline();
+    super.createPipelines();
 
-    // Compute pipeline (error diffusion dithering)
-    await this.#createComputePipeline();
+    // Compute pipelines (error diffusion dithering), reporting shader errors
+    const { texture, external } = this.#describeComputePipelines();
+    await assertCompiles(texture.compute.module, "Dithering compute shader");
+    await assertCompiles(external.compute.module, "Dithering external compute shader");
+    try {
+      this.#computePipeline = await this.ctx.device.createComputePipelineAsync(texture);
+      this.#externalComputePipeline = await this.ctx.device.createComputePipelineAsync(external);
+    } catch (error) {
+      throw new Error(
+        `Failed to create dithering compute pipeline: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
-  async #createComputePipeline(): Promise<void> {
+  override createPipelines(): void {
+    super.createPipelines();
+    const { texture, external } = this.#describeComputePipelines();
+    this.#computePipeline = this.ctx.device.createComputePipeline(texture);
+    this.#externalComputePipeline = this.ctx.device.createComputePipeline(external);
+  }
+
+  #describeComputePipelines(): Record<"texture" | "external", GPUComputePipelineDescriptor> {
     const device = this.ctx.device;
 
     this.#computeBindGroupLayout = device.createBindGroupLayout({
@@ -97,7 +119,7 @@ export class DitheringShader extends ShaderPass {
         {
           binding: 2,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: "write-only", format: this.ctx.intermediateFormat },
+          storageTexture: { access: "write-only", format: this.ctx.targetFormat },
         },
         {
           binding: 3,
@@ -123,7 +145,7 @@ export class DitheringShader extends ShaderPass {
         {
           binding: 2,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { access: "write-only", format: this.ctx.intermediateFormat },
+          storageTexture: { access: "write-only", format: this.ctx.targetFormat },
         },
         {
           binding: 3,
@@ -133,9 +155,10 @@ export class DitheringShader extends ShaderPass {
       ],
     });
 
+    // A storage texture's format is part of the shader.
     const computeSource = ditheringComputeShaderSource.replace(
       "texture_storage_2d<rgba16float",
-      `texture_storage_2d<${this.ctx.intermediateFormat}`,
+      `texture_storage_2d<${this.ctx.targetFormat}`,
     );
     const shaderModule = device.createShaderModule({
       label: "Dithering compute shader",
@@ -146,19 +169,6 @@ export class DitheringShader extends ShaderPass {
       code: createExternalComputeShaderSource(computeSource),
     });
 
-    const compilationInfo = await shaderModule.getCompilationInfo();
-    const errors = compilationInfo.messages.filter((m) => m.type === "error");
-    if (errors.length > 0) {
-      const errorMessages = errors.map((e) => `Line ${e.lineNum}: ${e.message}`).join("\n");
-      throw new Error(`Dithering compute shader compilation failed:\n${errorMessages}`);
-    }
-    const externalCompilationInfo = await externalShaderModule.getCompilationInfo();
-    const externalErrors = externalCompilationInfo.messages.filter((m) => m.type === "error");
-    if (externalErrors.length > 0) {
-      const errorMessages = externalErrors.map((e) => `Line ${e.lineNum}: ${e.message}`).join("\n");
-      throw new Error(`Dithering external compute shader compilation failed:\n${errorMessages}`);
-    }
-
     const pipelineLayout = device.createPipelineLayout({
       label: "Dithering compute pipeline layout",
       bindGroupLayouts: [this.#computeBindGroupLayout],
@@ -168,28 +178,18 @@ export class DitheringShader extends ShaderPass {
       bindGroupLayouts: [this.#externalComputeBindGroupLayout],
     });
 
-    try {
-      this.#computePipeline = await device.createComputePipelineAsync({
+    return {
+      texture: {
         label: "Dithering compute pipeline",
         layout: pipelineLayout,
-        compute: {
-          module: shaderModule,
-          entryPoint: "main",
-        },
-      });
-      this.#externalComputePipeline = await device.createComputePipelineAsync({
+        compute: { module: shaderModule, entryPoint: "main" },
+      },
+      external: {
         label: "Dithering external compute pipeline",
         layout: externalPipelineLayout,
-        compute: {
-          module: externalShaderModule,
-          entryPoint: "main",
-        },
-      });
-    } catch (error) {
-      throw new Error(
-        `Failed to create dithering compute pipeline: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+        compute: { module: externalShaderModule, entryPoint: "main" },
+      },
+    };
   }
 
   #getOrCreateErrorBuffer(entityId: string, width: number, height: number): GPUBuffer {
@@ -299,11 +299,17 @@ export class DitheringShader extends ShaderPass {
 
     const pool = this.ctx.texturePool;
     const computeOutputTexture = pool
-      ? pool.acquire(width, height, computeUsage, `Compute output intermediate`)
+      ? pool.acquire(
+          width,
+          height,
+          computeUsage,
+          `Compute output intermediate`,
+          this.ctx.targetFormat,
+        )
       : device.createTexture({
           label: `Compute output intermediate texture`,
           size: [width, height],
-          format: this.ctx.intermediateFormat,
+          format: this.ctx.targetFormat,
           usage: computeUsage,
         });
 
@@ -359,11 +365,17 @@ export class DitheringShader extends ShaderPass {
 
     const pool = this.ctx.texturePool;
     const computeOutputTexture = pool
-      ? pool.acquire(width, height, computeUsage, `Compute external output intermediate`)
+      ? pool.acquire(
+          width,
+          height,
+          computeUsage,
+          `Compute external output intermediate`,
+          this.ctx.targetFormat,
+        )
       : device.createTexture({
           label: `Compute external output intermediate texture`,
           size: [width, height],
-          format: this.ctx.intermediateFormat,
+          format: this.ctx.targetFormat,
           usage: computeUsage,
         });
 

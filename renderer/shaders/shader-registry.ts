@@ -5,10 +5,25 @@ import type { ExternalTextureSource, ShaderPass } from "./shader-pass.ts";
 
 export class ShaderRegistry {
   #passes: Map<string, ShaderPass> = new Map();
+  /** Passes whose pipelines are built on their first draw. */
+  #deferred: Set<ShaderPass> = new Set();
 
-  /** Register a shader pass for a given type */
+  /** Register an initialized shader pass for a given type */
   register(shaderType: ShaderType, pass: ShaderPass): void {
     this.#passes.set(shaderType, pass);
+  }
+
+  /** Register a pass that has its resources loaded, but builds its pipelines when first drawn. */
+  registerDeferred(shaderType: ShaderType, pass: ShaderPass): void {
+    this.#passes.set(shaderType, pass);
+    this.#deferred.add(pass);
+  }
+
+  #passToDraw(shaderType: ShaderType): ShaderPass {
+    const pass = this.#passes.get(shaderType);
+    if (!pass) throw new Error(`Shader pass not registered: ${shaderType}`);
+    if (this.#deferred.delete(pass)) pass.createPipelines();
+    return pass;
   }
 
   /** Get a shader pass by type */
@@ -33,8 +48,7 @@ export class ShaderRegistry {
     encoder: GPUCommandEncoder,
     outputRegion?: ShaderOutputRegion | null,
   ): void {
-    const pass = this.#passes.get(entity.shaderType);
-    if (!pass) throw new Error(`Shader pass not registered: ${entity.shaderType}`);
+    const pass = this.#passToDraw(entity.shaderType);
     pass.execute(entity, sourceTexture, outputTexture, encoder, outputRegion);
   }
 
@@ -45,8 +59,7 @@ export class ShaderRegistry {
     encoder: GPUCommandEncoder,
     outputRegion?: ShaderOutputRegion | null,
   ): void {
-    const pass = this.#passes.get(entity.shaderType);
-    if (!pass) throw new Error(`Shader pass not registered: ${entity.shaderType}`);
+    const pass = this.#passToDraw(entity.shaderType);
     pass.executeExternal(entity, source, outputTexture, encoder, outputRegion);
   }
 
@@ -69,8 +82,7 @@ export class ShaderRegistry {
   ): void {
     if (chain.length === 0) return;
     if (chain.length === 1) {
-      const pass = this.#passes.get(chain[0]!);
-      if (!pass) throw new Error(`Shader pass not registered: ${chain[0]}`);
+      const pass = this.#passToDraw(chain[0]!);
       pass.execute(entity, sourceTexture, outputTexture, encoder);
       return;
     }
@@ -94,8 +106,7 @@ export class ShaderRegistry {
     let readFrom = sourceTexture;
 
     for (let i = 0; i < chain.length; i++) {
-      const pass = this.#passes.get(chain[i]!);
-      if (!pass) throw new Error(`Shader pass not registered: ${chain[i]}`);
+      const pass = this.#passToDraw(chain[i]!);
 
       const isLast = i === chain.length - 1;
       const writeTo = isLast ? outputTexture : pingPong;
@@ -115,5 +126,6 @@ export class ShaderRegistry {
       pass.destroy();
     }
     this.#passes.clear();
+    this.#deferred.clear();
   }
 }

@@ -40,15 +40,26 @@ export class TexturePool {
   /**
    * Generate cache key from texture parameters
    */
-  #getKey(width: number, height: number, usage: GPUTextureUsageFlags): string {
-    return `${width}x${height}-${usage}`;
+  #getKey(
+    width: number,
+    height: number,
+    usage: GPUTextureUsageFlags,
+    format: GPUTextureFormat,
+  ): string {
+    return `${width}x${height}-${usage}-${format}`;
   }
 
   /**
    * Acquire a texture from the pool or create a new one
    */
-  acquire(width: number, height: number, usage: GPUTextureUsageFlags, label?: string): GPUTexture {
-    const key = this.#getKey(width, height, usage);
+  acquire(
+    width: number,
+    height: number,
+    usage: GPUTextureUsageFlags,
+    label?: string,
+    format = this.#format,
+  ): GPUTexture {
+    const key = this.#getKey(width, height, usage, format);
     const pool = this.#pool.get(key);
 
     if (pool && pool.length > 0) {
@@ -63,7 +74,7 @@ export class TexturePool {
     return this.#device.createTexture({
       label: label ?? `Pooled texture ${key}`,
       size: [width, height],
-      format: this.#format,
+      format,
       usage,
     });
   }
@@ -72,7 +83,8 @@ export class TexturePool {
    * Release a texture back to the pool for reuse
    */
   release(texture: GPUTexture, width: number, height: number, usage: GPUTextureUsageFlags): void {
-    const key = this.#getKey(width, height, usage);
+    const { format } = texture;
+    const key = this.#getKey(width, height, usage, format);
     let pool = this.#pool.get(key);
 
     if (!pool) {
@@ -83,7 +95,7 @@ export class TexturePool {
     // The texture may still be referenced by the command buffer currently being encoded.
     // Keep it recyclable, but never destroy released resources before commitSubmitted(),
     // which callers invoke strictly after queue.submit().
-    const byteSize = getTextureByteSize(width, height, this.#format);
+    const byteSize = getTextureByteSize(width, height, format);
     pool.push({ texture, lastUsedFrame: this.#currentFrame, byteSize });
     this.#residentBytes += byteSize;
     this.#textureCount++;
