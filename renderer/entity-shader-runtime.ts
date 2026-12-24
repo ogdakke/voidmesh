@@ -33,6 +33,9 @@ export type EntityShaderSource =
   | { kind: "texture"; texture: GPUTexture }
   | ({ kind: "external" } & ExternalTextureSource);
 
+/** Throwaway: which costs a bench run leaves out. */
+const ABLATE: string[] = (import.meta.env.VITE_ABLATE ?? "").split(",");
+
 export class EntityShaderRuntime {
   #device: GPUDevice;
   #colorConfig: GpuColorConfig;
@@ -139,6 +142,7 @@ export class EntityShaderRuntime {
     /** The part of the output that shows; passes may skip the rest. */
     outputRegion?: ShaderOutputRegion | null | undefined;
   }): void {
+    if (ABLATE.includes("noencode")) return;
     const { entity, source, outputTexture, encoder, width, height } = params;
 
     if (params.respectShowOriginal && entity.shaderParams.showOriginal) {

@@ -192,6 +192,7 @@ const INSTANCE_SCALE_SHIFT = INSTANCE_ROTATION_BITS;
 const INSTANCE_FLAG_SELECTED = 1 << 26;
 const INSTANCE_FLAG_DEBUG = 1 << 27;
 const INSTANCE_FLAG_LOCKED = 1 << 28;
+const ABLATE: string[] = (import.meta.env.VITE_ABLATE ?? "").split(",");
 
 function getDragSelectModeValue(mode: DragSelectMode | null): number {
   switch (mode) {
@@ -776,6 +777,7 @@ export class CompositionPass {
     this.#proof?.endFrame();
   }
   primeImmutableSource(texture: GPUTexture, encoder: GPUCommandEncoder): void {
+    if (ABLATE.includes("noproof")) return;
     this.#proof ??= new OpaqueTextureProof(this.#device);
     this.#proof.get(texture, encoder);
   }
@@ -1746,7 +1748,7 @@ export class CompositionPass {
         const previous = commandCount > 0 ? this.#drawCommands[commandCount - 1] : undefined;
         if (
           previous?.kind === "texture" &&
-          previous.texture === texture &&
+          (previous.texture === texture || ABLATE.includes("onedraw")) &&
           previous.item === null
         ) {
           previous.instanceCount++;
