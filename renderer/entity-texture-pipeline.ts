@@ -433,7 +433,7 @@ export class EntityTexturePipeline {
       outputTexture = this.#device.createTexture({
         label: `Entity ${entity.id} processed texture`,
         size: [width, height],
-        format: this.#colorConfig.intermediateFormat,
+        format: this.#colorConfig.outputFormat ?? this.#colorConfig.intermediateFormat,
         usage: outputUsage,
       });
       this.#processedTextureAllocations++;
@@ -469,7 +469,11 @@ export class EntityTexturePipeline {
         cachedTexture?.compositionSource ??
         recycledTexture?.compositionSource ??
         ({ kind: "texture", texture: outputTexture } as const),
-      byteSize: getTextureByteSize(width, height, this.#colorConfig.intermediateFormat),
+      byteSize: getTextureByteSize(
+        width,
+        height,
+        this.#colorConfig.outputFormat ?? this.#colorConfig.intermediateFormat,
+      ),
       lastUsedFrame: this.#currentFrame,
       contentRevision,
       asset: needsContinuousShaderRender ? null : getSharedImageAsset(entity),

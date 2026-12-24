@@ -133,13 +133,17 @@ export class DitheringShader extends ShaderPass {
       ],
     });
 
+    const computeSource = ditheringComputeShaderSource.replace(
+      "texture_storage_2d<rgba16float",
+      `texture_storage_2d<${this.ctx.intermediateFormat}`,
+    );
     const shaderModule = device.createShaderModule({
       label: "Dithering compute shader",
-      code: ditheringComputeShaderSource,
+      code: computeSource,
     });
     const externalShaderModule = device.createShaderModule({
       label: "Dithering external compute shader",
-      code: createExternalComputeShaderSource(ditheringComputeShaderSource),
+      code: createExternalComputeShaderSource(computeSource),
     });
 
     const compilationInfo = await shaderModule.getCompilationInfo();

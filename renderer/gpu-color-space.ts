@@ -40,6 +40,8 @@ export interface GpuColorConfig {
   readonly canvasColorSpace: PredefinedColorSpace;
   /** Intermediate texture format for shader pipeline (always rgba16float) */
   readonly intermediateFormat: GPUTextureFormat;
+  /** Format of finished effect images on the canvas; effects are still worked out in intermediateFormat */
+  readonly outputFormat?: GPUTextureFormat;
   /** Color space for copyExternalImageToTexture and OffscreenCanvas 2D contexts */
   readonly textureColorSpace: PredefinedColorSpace;
 }
@@ -76,6 +78,7 @@ export function detectGpuColorConfig(device: GPUDevice): GpuColorConfig {
       canvasFormat: "rgba16float",
       canvasColorSpace: "display-p3",
       intermediateFormat: "rgba16float",
+      outputFormat: getOutputFormat(),
       textureColorSpace: "display-p3",
     } satisfies GpuColorConfig);
   }
@@ -85,6 +88,15 @@ export function detectGpuColorConfig(device: GPUDevice): GpuColorConfig {
     canvasFormat: navigator.gpu.getPreferredCanvasFormat(),
     canvasColorSpace: "srgb",
     intermediateFormat: "rgba16float",
+    outputFormat: getOutputFormat(),
     textureColorSpace: "srgb",
   } satisfies GpuColorConfig);
+}
+
+/** Trial switch: `?output16=1`, or VITE_OUTPUT16=1 for a bench run, stores 16 bits as before. */
+function getOutputFormat(): GPUTextureFormat {
+  const search = globalThis.location?.search ?? "";
+  const keep16 =
+    import.meta.env.VITE_OUTPUT16 === "1" || new URLSearchParams(search).get("output16") === "1";
+  return keep16 ? "rgba16float" : "rgba8unorm";
 }

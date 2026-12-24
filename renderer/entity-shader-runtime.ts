@@ -20,7 +20,7 @@ import { MeltShader } from "./shaders/melt-shader.ts";
 import type { ShaderContext } from "./shaders/shader-pass.ts";
 import type { ExternalTextureSource } from "./shaders/shader-pass.ts";
 import { ShaderRegistry } from "./shaders/shader-registry.ts";
-import type { TexturePool } from "./texture-pool.ts";
+import { TexturePool } from "./texture-pool.ts";
 
 export interface EntityShaderRuntimeOptions {
   device: GPUDevice;
@@ -38,6 +38,10 @@ export class EntityShaderRuntime {
   #colorConfig: GpuColorConfig;
   #texturePool: TexturePool | null;
   #shaderRegistry = new ShaderRegistry();
+  /** The same effects, writing straight to finished images in the output format. */
+  #outputShaderRegistry: ShaderRegistry | null = null;
+  #outputTexturePool: TexturePool | null = null;
+  #outputAlphaMaskPass: AlphaMaskPass | null = null;
   #processingPipeline: ProcessingPipeline;
   #passthroughCopyPass: CopyPass;
   #alphaMaskPass: AlphaMaskPass;
@@ -88,6 +92,8 @@ export class EntityShaderRuntime {
       this.#device,
       this.#colorConfig.intermediateFormat,
       this.#colorConfig.supportsP3,
+      config.rendering.processingTextureBudgetBytes,
+      this.#outputFormat,
     );
     this.#passthroughCopyPass = new CopyPass(
       this.#device,
@@ -95,6 +101,21 @@ export class EntityShaderRuntime {
       CopyAlpha.premultiply,
     );
     this.#alphaMaskPass = new AlphaMaskPass(this.#device, this.#colorConfig.intermediateFormat);
+    if (this.#outputFormat !== this.#colorConfig.intermediateFormat) {
+      this.#outputShaderRegistry = new ShaderRegistry();
+      this.#outputTexturePool = new TexturePool(this.#device, this.#outputFormat);
+      this.#outputAlphaMaskPass = new AlphaMaskPass(this.#device, this.#outputFormat);
+    }
+  }
+
+  get #outputFormat(): GPUTextureFormat {
+    return this.#colorConfig.outputFormat ?? this.#colorConfig.intermediateFormat;
+  }
+
+  #registryFor(texture: GPUTexture): ShaderRegistry {
+    return this.#outputShaderRegistry && texture.format === this.#outputFormat
+      ? this.#outputShaderRegistry
+      : this.#shaderRegistry;
   }
 
   get passthroughCopyPass(): CopyPass {
@@ -108,27 +129,41 @@ export class EntityShaderRuntime {
   async initialize(): Promise<void> {
     if (this.#initialized) return;
 
-    const asciiShader = new AsciiShader(this.#shaderContext);
+    await this.#registerShaders(this.#shaderRegistry, this.#shaderContext);
+    if (this.#outputShaderRegistry) {
+      const pool = this.#outputTexturePool!;
+      await this.#registerShaders(this.#outputShaderRegistry, {
+        ...this.#shaderContext,
+        intermediateFormat: this.#outputFormat,
+        texturePool: pool,
+        releaseTexture: (texture, width, height, usage) =>
+          pool.release(texture, width, height, usage),
+      });
+    }
+    this.#processingPipeline.initialize();
+    this.#initialized = true;
+  }
+
+  async #registerShaders(registry: ShaderRegistry, context: ShaderContext): Promise<void> {
+    const asciiShader = new AsciiShader(context);
     asciiShader.onEntityError = this.#onEntityError;
     const shaders = [
-      [ShaderType.halftone, new HalftoneShader(this.#shaderContext)] as const,
-      [ShaderType.print, new HalftoneShader(this.#shaderContext)] as const,
-      [ShaderType.blobs, new BlobsShader(this.#shaderContext)] as const,
-      [ShaderType.melt, new MeltShader(this.#shaderContext)] as const,
-      [ShaderType.glass, new GlassShader(this.#shaderContext)] as const,
-      [ShaderType.glitch, new GlitchShader(this.#shaderContext)] as const,
+      [ShaderType.halftone, new HalftoneShader(context)] as const,
+      [ShaderType.print, new HalftoneShader(context)] as const,
+      [ShaderType.blobs, new BlobsShader(context)] as const,
+      [ShaderType.melt, new MeltShader(context)] as const,
+      [ShaderType.glass, new GlassShader(context)] as const,
+      [ShaderType.glitch, new GlitchShader(context)] as const,
       [ShaderType.ascii, asciiShader] as const,
-      [ShaderType.dithering, new DitheringShader(this.#shaderContext)] as const,
+      [ShaderType.dithering, new DitheringShader(context)] as const,
     ];
 
     await Promise.all(
       shaders.map(async ([type, pass]) => {
         await pass.initialize();
-        this.#shaderRegistry.register(type, pass);
+        registry.register(type, pass);
       }),
     );
-    this.#processingPipeline.initialize();
-    this.#initialized = true;
   }
 
   encode(params: {
@@ -218,7 +253,9 @@ export class EntityShaderRuntime {
     let pipelineOutputTexture = outputTexture;
     let alphaMaskIntermediateTexture: GPUTexture | null = null;
     let postProcessIntermediateTexture: GPUTexture | null = null;
-    const reuseOutputTextureForPostProcessSource = postProcessEnabled && applySourceAlphaMask;
+    // An 8-bit output would round the effect before post-processing works on it.
+    const reuseOutputTextureForPostProcessSource =
+      postProcessEnabled && applySourceAlphaMask && !this.#outputShaderRegistry;
 
     if (applySourceAlphaMask) {
       alphaMaskIntermediateTexture = this.#acquireTexture(
@@ -246,7 +283,7 @@ export class EntityShaderRuntime {
     }
 
     if (shaderSource.kind === "external") {
-      this.#shaderRegistry.applyShaderExternal(
+      this.#registryFor(mainShaderOutputTexture).applyShaderExternal(
         entity,
         shaderSource,
         mainShaderOutputTexture,
@@ -254,7 +291,7 @@ export class EntityShaderRuntime {
         outputRegion,
       );
     } else {
-      this.#shaderRegistry.applyShader(
+      this.#registryFor(mainShaderOutputTexture).applyShader(
         entity,
         shaderSource.texture,
         mainShaderOutputTexture,
@@ -284,7 +321,11 @@ export class EntityShaderRuntime {
     }
 
     if (alphaMaskIntermediateTexture) {
-      this.#alphaMaskPass.encode(
+      const alphaMaskPass =
+        this.#outputAlphaMaskPass && outputTexture.format === this.#outputFormat
+          ? this.#outputAlphaMaskPass
+          : this.#alphaMaskPass;
+      alphaMaskPass.encode(
         encoder,
         alphaMaskIntermediateTexture,
         source,
@@ -339,11 +380,15 @@ export class EntityShaderRuntime {
 
   beginFrame(): void {
     this.#shaderRegistry.beginFrame();
+    this.#outputShaderRegistry?.beginFrame();
+    // The last frame's commands were submitted by now.
+    this.#outputTexturePool?.nextFrame();
     this.#processingPipeline.beginFrame();
   }
 
   removeEntity(entityId: string): void {
     this.#shaderRegistry.removeEntity(entityId);
+    this.#outputShaderRegistry?.removeEntity(entityId);
     this.#processingPipeline.removeEntity(entityId);
   }
 
@@ -352,14 +397,16 @@ export class EntityShaderRuntime {
   }
 
   removeGlassEntity(entityId: string): void {
-    const glassShader = this.#shaderRegistry.get(ShaderType.glass) as GlassShader | undefined;
-    glassShader?.removeEntity(entityId);
+    this.#shaderRegistry.get(ShaderType.glass)?.removeEntity(entityId);
+    this.#outputShaderRegistry?.get(ShaderType.glass)?.removeEntity(entityId);
   }
 
   destroy(): void {
     this.flushTextureReleases();
     this.#passthroughCopyPass.destroy();
     this.#shaderRegistry.destroy();
+    this.#outputShaderRegistry?.destroy();
+    this.#outputTexturePool?.destroy();
     this.#processingPipeline.destroy();
   }
 }
