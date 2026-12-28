@@ -4,12 +4,9 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { act, fireEvent, screen } from "@testing-library/react";
-import { BottomBarItem, MobileBottomBar } from "#components/mobile-bottom/mobile-bottom-bar.tsx";
+import { MobileBottomBar } from "#components/mobile-bottom/mobile-bottom-bar.tsx";
 import { items } from "#components/mobile-bottom/bar-items.ts";
-import {
-  useMobileBarItems,
-  type MobileBarItem,
-} from "#components/mobile-bottom/use-mobile-bar-items.ts";
+import { useMobileBarItems } from "#components/mobile-bottom/use-mobile-bar-items.ts";
 import { ShaderType } from "#types/canvas.ts";
 import { createEntityInput } from "../helpers/test-entity.ts";
 import { renderWithCanvas } from "../helpers/render-with-providers.tsx";
@@ -30,19 +27,21 @@ function Bar() {
   const { activeItem, disabledByItem, setActiveItem } = useMobileBarItems();
   return (
     <MobileBottomBar
-      items={items}
+      tabs={items.map((item) => ({
+        value: item,
+        label: item,
+        icon: null,
+        disabled: disabledByItem[item],
+      }))}
       value={activeItem}
-      onChange={(item) => setActiveItem(item as MobileBarItem | null)}
-    >
-      {items.map((item) => (
-        <BottomBarItem key={item} label={item} disabled={disabledByItem[item]} />
-      ))}
-    </MobileBottomBar>
+      onChange={setActiveItem}
+    />
   );
 }
 
-const tab = (label: string) => screen.getByRole("button", { name: label });
-const isActive = (label: string) => tab(label).hasAttribute("data-active");
+const tab = (label: string) => screen.getByRole("tab", { name: label });
+const isActive = (label: string) => tab(label).getAttribute("aria-selected") === "true";
+const isDisabled = (label: string) => tab(label).querySelector("[data-tab-disabled]") !== null;
 
 describe("mobile bottom bar tab fallback", () => {
   test("switches from colors to the first tab when the selection has no palette, and stays", () => {
@@ -62,7 +61,7 @@ describe("mobile bottom bar tab fallback", () => {
     expect(isActive("colors")).toBe(true);
 
     act(() => canvas.selectEntity(withoutPalette));
-    expect(tab("colors").getAttribute("aria-disabled")).toBe("true");
+    expect(isDisabled("colors")).toBe(true);
     expect(isActive("style")).toBe(true);
     expect(isActive("colors")).toBe(false);
 
@@ -87,5 +86,20 @@ describe("mobile bottom bar tab fallback", () => {
     fireEvent.click(tab("colors"));
     act(() => canvas.selectEntity(second));
     expect(isActive("colors")).toBe(true);
+  });
+
+  test("ignores taps on a disabled tab", () => {
+    const { canvas } = renderWithCanvas(<Bar />);
+
+    act(() => {
+      const id = canvas.addEntity(createEntityInput());
+      canvas.selectEntity(id);
+      canvas.changeShaderType(ShaderType.glass);
+    });
+
+    expect(isDisabled("colors")).toBe(true);
+    fireEvent.click(tab("colors"));
+    expect(isActive("style")).toBe(true);
+    expect(isActive("colors")).toBe(false);
   });
 });
