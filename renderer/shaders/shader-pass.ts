@@ -28,7 +28,8 @@ export interface ShaderContext {
     usage: GPUTextureUsageFlags,
   ) => void;
   /** Intermediate texture format for the rendering pipeline */
-  intermediateFormat: GPUTextureFormat;
+  /** Format of the textures these passes write to */
+  targetFormat: GPUTextureFormat;
   /** Whether the GPU is rendering in Display P3 color space */
   supportsP3: boolean;
   /** Whether WGSL `var<immediate>` and pass.setImmediates are available. */
@@ -101,8 +102,17 @@ export abstract class ShaderPass {
    */
   abstract writeVariantUniforms(entity: EffectRenderEntity): void;
 
-  /** Async initialization. Default creates pipeline. Override for async resources like ASCII atlas. */
+  /** Load what drawing needs besides pipelines, such as the ASCII atlas. */
+  async loadResources(): Promise<void> {}
+
+  /** Make the pass ready to draw. */
   async initialize(): Promise<void> {
+    await this.loadResources();
+    this.createPipelines();
+  }
+
+  /** Build every pipeline. Synchronous, so a pass can also do this right before its first draw. */
+  createPipelines(): void {
     this.bindGroupLayout = this.createBindGroupLayout();
     this.pipeline = this.createPipeline();
     this.externalBindGroupLayout = this.createExternalBindGroupLayout();
@@ -255,7 +265,7 @@ export abstract class ShaderPass {
       fragment: {
         module: shaderModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.ctx.intermediateFormat }],
+        targets: [{ format: this.ctx.targetFormat }],
       },
       primitive: { topology: "triangle-list" },
     });
@@ -279,7 +289,7 @@ export abstract class ShaderPass {
       fragment: {
         module: shaderModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.ctx.intermediateFormat }],
+        targets: [{ format: this.ctx.targetFormat }],
       },
       primitive: { topology: "triangle-list" },
     });

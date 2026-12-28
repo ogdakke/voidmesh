@@ -26,15 +26,7 @@ export class AsciiShader extends ShaderPass {
     return asciiShaderSource;
   }
 
-  override async initialize(): Promise<void> {
-    await this.#loadAtlas();
-    this.bindGroupLayout = this.createBindGroupLayout();
-    this.pipeline = this.createPipeline();
-    this.externalBindGroupLayout = this.createExternalBindGroupLayout();
-    this.externalPipeline = this.createExternalPipeline();
-  }
-
-  async #loadAtlas(): Promise<void> {
+  override async loadResources(): Promise<void> {
     try {
       const response = await fetch("/media/ascii-atlas.png");
       if (!response.ok) {

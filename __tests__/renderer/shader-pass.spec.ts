@@ -198,7 +198,7 @@ function createContext(createBuffer: GPUDevice["createBuffer"]): ShaderContext {
     sortedPaletteCache: null,
     texturePool: null,
     releaseTexture: vi.fn<ShaderContext["releaseTexture"]>(),
-    intermediateFormat: "rgba16float",
+    targetFormat: "rgba16float",
     supportsP3: false,
     supportsImmediates: false,
   };
