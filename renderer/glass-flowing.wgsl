@@ -239,5 +239,5 @@ fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
   // --- Step 6: Combine ---
   let result = vec3f(colorR, colorG, colorB) * caustic + fresnel;
 
-  return vec4f(clamp(result, vec3f(0.0), vec3f(1.0)), colorA);
+  return vec4f(clamp(result, vec3f(0.0), vec3f(1.0)) * colorA, colorA);
 }

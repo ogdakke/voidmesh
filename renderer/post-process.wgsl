@@ -107,17 +107,17 @@ fn fs_main(@builtin(position) fragCoord: vec4f) -> @location(0) vec4f {
     color = color + bloomColor * uniforms.bloom_intensity;
   }
 
+  // Get alpha from original texture
+  let alpha = textureSample(sourceTexture, sourceSampler, uv).a;
+
   // Apply grain (last, adds noise on top)
   if ((flags & FLAG_GRAIN) != 0u && uniforms.grain_intensity > 0.0) {
     let grainValue = grain(uv, uniforms.time, uniforms.grain_size, uniforms.grain_intensity);
-    color += vec3f(grainValue);
+    color += vec3f(grainValue * alpha);
   }
 
-  // Clamp to valid range
-  color = clamp(color, vec3f(0.0), vec3f(1.0));
-
-  // Get alpha from original texture
-  let alpha = textureSample(sourceTexture, sourceSampler, uv).a;
+  // Premultiplied, so no channel can exceed alpha
+  color = clamp(color, vec3f(0.0), vec3f(alpha));
 
   return vec4f(color, alpha);
 }

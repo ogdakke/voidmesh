@@ -1,4 +1,13 @@
+import { createEnum } from "#types/index.ts";
 import copyPassSource from "./copy-pass.wgsl?raw";
+
+/** What a copy does with alpha; each has an `fs_` entry point in copy-pass.wgsl. */
+export const CopyAlpha = createEnum({
+  keep: "keep",
+  premultiply: "premultiply",
+  unpremultiply: "unpremultiply",
+});
+export type CopyAlpha = (typeof CopyAlpha)["infer"];
 
 /**
  * Simple full-screen copy pass that samples a texture and writes to a
@@ -16,7 +25,11 @@ export class CopyPass {
   #sourceBindings = new WeakMap<GPUTexture, { view: GPUTextureView; bindGroup: GPUBindGroup }>();
   #destinationViews = new WeakMap<GPUTexture, GPUTextureView>();
 
-  constructor(device: GPUDevice, targetFormat: GPUTextureFormat = "rgba8unorm") {
+  constructor(
+    device: GPUDevice,
+    targetFormat: GPUTextureFormat = "rgba8unorm",
+    alpha: CopyAlpha = CopyAlpha.keep,
+  ) {
     this.#device = device;
 
     this.#sampler = device.createSampler({
@@ -57,7 +70,7 @@ export class CopyPass {
       vertex: { module: shaderModule, entryPoint: "vs_main" },
       fragment: {
         module: shaderModule,
-        entryPoint: "fs_main",
+        entryPoint: `fs_${alpha}`,
         targets: [{ format: targetFormat }],
       },
       primitive: { topology: "triangle-list" },

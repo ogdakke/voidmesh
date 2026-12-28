@@ -191,6 +191,8 @@ struct CrossingPaint {
   selected: u32,
   debug: u32,
   border: vec2f,
+  // An effect's output, whose colors are premultiplied. Uploaded sources aren't.
+  premultiplied: bool,
 }
 fn sampleCrossingTexture(uv: vec2f) -> vec4f {
   // Composition owns preview LOD and these textures have exactly one mip level.
@@ -203,7 +205,10 @@ fn crossingSample(uv: vec2f, paint: CrossingPaint) -> vec4f {
     let blue = vec3f(59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0);
     return vec4f(select(blue, vec3f(1.0, 0.0, 0.0), paint.debug == 1u), 1.0);
   }
-  let color = sampleCrossingTexture(clamp(uv, vec2f(0.0), vec2f(1.0)));
+  var color = sampleCrossingTexture(clamp(uv, vec2f(0.0), vec2f(1.0)));
+  // Composition blends straight colors. Dividing after the texture is filtered keeps
+  // transparent neighbors from darkening an edge.
+  if (paint.premultiplied) { color = vec4f(color.rgb / max(color.a, 0.0001), color.a); }
   return color * select(0.0, 1.0, all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0)));
 }
 fn crossingMaterial(uv: vec2f, world: vec2f, range: vec2u, size: vec2f, pose: vec2f, paint: CrossingPaint, alphaOnly: bool) -> vec4f {

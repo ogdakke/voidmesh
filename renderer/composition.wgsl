@@ -22,7 +22,7 @@ struct EntityUniforms {
   scale: f32,         // Visual drag scale (1.0 = normal, < 1.0 = shrunk)
   disintProgress: f32, // Disintegration progress (0 = inactive, 0-1 = dissolving)
   disintSeed: f32,    // Per-entity random seed for noise variation
-  _pad3: f32,
+  premultiplied: u32, // 1 for effect output and disintegration snapshots, 0 for a source
 }
 
 @group(0) @binding(0) var<uniform> viewport: ViewportUniforms;
@@ -150,7 +150,7 @@ fn vs_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 
 @fragment
 fn fs_restore(input: VertexOutput) -> @location(0) vec4f {
-  let paint = CrossingPaint(input.crossingSlice, entity.isSelected, entity.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom));
+  let paint = CrossingPaint(input.crossingSlice, entity.isSelected, entity.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom), entity.premultiplied != 0u);
   if (input.actionCard != 0u) { return crossingColor(input.uv, input.world, input.contactRange, input.cardSize, input.cardPose, paint); }
   if (!crossingTouchesLifted(input.world, input.contactRange)) { discard; }
   let alpha = crossingMaterial(input.uv, input.world, input.contactRange, input.cardSize, input.cardPose, paint, true).a;
@@ -162,7 +162,7 @@ fn fs_restore(input: VertexOutput) -> @location(0) vec4f {
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     // Sample texture (clamp UV for expanded border region)
-    let textureColor = crossingColor(input.uv, input.world, input.contactRange, input.cardSize, input.cardPose, CrossingPaint(input.crossingSlice, entity.isSelected, entity.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom)));
+    let textureColor = crossingColor(input.uv, input.world, input.contactRange, input.cardSize, input.cardPose, CrossingPaint(input.crossingSlice, entity.isSelected, entity.debugMode, vec2f(BORDER_PX) / (input.cardSize * viewport.zoom), entity.premultiplied != 0u));
 
     // Outside border: UV is outside [0,1] when quad is expanded for selection
     let inBorder = input.uv.x < 0.0 || input.uv.x > 1.0 || input.uv.y < 0.0 || input.uv.y > 1.0;

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
-import { CopyPass } from "#renderer/copy-pass.ts";
+import { CopyAlpha, CopyPass } from "#renderer/copy-pass.ts";
+import copyPassSource from "#renderer/copy-pass.wgsl?raw";
 
 describe("CopyPass", () => {
   beforeAll(() => {
@@ -36,6 +37,18 @@ describe("CopyPass", () => {
     pass.encode(encoder, createTexture(), secondDestination);
     expect(device.createBindGroup).toHaveBeenCalledTimes(2);
   });
+
+  test.each([CopyAlpha.keep, CopyAlpha.premultiply, CopyAlpha.unpremultiply])(
+    "%s has its own fragment entry point",
+    (alpha) => {
+      const device = createDevice();
+      new CopyPass(device, "rgba8unorm", alpha);
+
+      const { fragment } = vi.mocked(device.createRenderPipeline).mock.calls[0]![0];
+      expect(fragment!.entryPoint).toBe(`fs_${alpha}`);
+      expect(copyPassSource).toContain(`fn ${fragment!.entryPoint}(`);
+    },
+  );
 });
 
 function createDevice(): GPUDevice & {

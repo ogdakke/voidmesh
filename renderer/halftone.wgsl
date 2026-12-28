@@ -320,10 +320,6 @@ fn plateValue(sep: vec4f, plate: u32) -> f32 {
   return v[plate];
 }
 
-fn unpremultiply(c: vec4f) -> vec3f {
-  return c.rgb / max(c.a, 1e-4);
-}
-
 // Area-preserving threshold for the cosine spot function:
 // the region {spot < c(t)} covers fraction t of the cell.
 fn coverageThreshold(t: f32) -> f32 {
@@ -355,10 +351,10 @@ fn plateInk(pixel: vec2f, plate: u32, dotGain: f32, paper: f32, misreg: f32, pix
   let s10 = sourceAt(c10);
   let s01 = sourceAt(c01);
   let s11 = sourceAt(c11);
-  let t00 = plateValue(separate(unpremultiply(s00), s00.a), plate);
-  let t10 = plateValue(separate(unpremultiply(s10), s10.a), plate);
-  let t01 = plateValue(separate(unpremultiply(s01), s01.a), plate);
-  let t11 = plateValue(separate(unpremultiply(s11), s11.a), plate);
+  let t00 = plateValue(separate(s00.rgb, s00.a), plate);
+  let t10 = plateValue(separate(s10.rgb, s10.a), plate);
+  let t01 = plateValue(separate(s01.rgb, s01.a), plate);
+  let t11 = plateValue(separate(s11.rgb, s11.a), plate);
   var t = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
 
   // Mechanical dot gain peaks in the midtones (+20% at 50% for dotGain 0.5); shadows plug.

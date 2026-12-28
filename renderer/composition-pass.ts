@@ -124,6 +124,7 @@ interface CompositionUniformState {
   positionOffsetX: number;
   positionOffsetY: number;
   visualScale: number;
+  premultiplied: boolean;
 }
 
 interface CompositionDrawCommand {
@@ -192,6 +193,7 @@ const INSTANCE_SCALE_SHIFT = INSTANCE_ROTATION_BITS;
 const INSTANCE_FLAG_SELECTED = 1 << 26;
 const INSTANCE_FLAG_DEBUG = 1 << 27;
 const INSTANCE_FLAG_LOCKED = 1 << 28;
+const INSTANCE_FLAG_PREMULTIPLIED = 1 << 29;
 
 function getDragSelectModeValue(mode: DragSelectMode | null): number {
   switch (mode) {
@@ -230,9 +232,15 @@ function packInstanceState(
       (scale << INSTANCE_SCALE_SHIFT) |
       (isSelected ? INSTANCE_FLAG_SELECTED : 0) |
       (debugMode ? INSTANCE_FLAG_DEBUG : 0) |
-      (entity.locked ? INSTANCE_FLAG_LOCKED : 0)) >>>
+      (entity.locked ? INSTANCE_FLAG_LOCKED : 0) |
+      (showsEffectOutput(entity) ? INSTANCE_FLAG_PREMULTIPLIED : 0)) >>>
     0
   );
+}
+
+/** Effects write premultiplied colors; an uploaded source, shown as it is, has straight ones. */
+function showsEffectOutput(entity: Pick<ShaderCanvasEntity, "shaderParams">): boolean {
+  return !entity.shaderParams.showOriginal;
 }
 
 export function createExternalCompositionShaderSource(source: string): string {
@@ -1623,7 +1631,7 @@ export class CompositionPass {
     this.#entityFloatView[8] = 1.0;
     this.#entityFloatView[9] = uniforms.progress;
     this.#entityFloatView[10] = uniforms.seed;
-    this.#entityFloatView[11] = 0;
+    this.#entityUintView[11] = 1; // snapshots are premultiplied
 
     this.#device.queue.writeBuffer(uniformBuffer, 0, this.#entityUniformData);
   }
@@ -1924,6 +1932,7 @@ export class CompositionPass {
     const width = entity.size.width;
     const height = entity.size.height;
     const rotation = entity.rotation;
+    const premultiplied = showsEffectOutput(entity);
     if (
       previous &&
       previous.positionX === positionX &&
@@ -1935,7 +1944,8 @@ export class CompositionPass {
       previous.debugMode === debugMode &&
       previous.positionOffsetX === positionOffsetX &&
       previous.positionOffsetY === positionOffsetY &&
-      previous.visualScale === visualScale
+      previous.visualScale === visualScale &&
+      previous.premultiplied === premultiplied
     ) {
       return previous;
     }
@@ -1951,7 +1961,7 @@ export class CompositionPass {
     this.#entityFloatView[8] = visualScale;
     this.#entityFloatView[9] = 0;
     this.#entityFloatView[10] = 0;
-    this.#entityFloatView[11] = 0;
+    this.#entityUintView[11] = premultiplied ? 1 : 0;
 
     this.#device.queue.writeBuffer(uniformBuffer, 0, this.#entityUniformData);
 
@@ -1966,6 +1976,7 @@ export class CompositionPass {
       positionOffsetX,
       positionOffsetY,
       visualScale,
+      premultiplied,
     };
     current.positionX = positionX;
     current.positionY = positionY;
@@ -1977,6 +1988,7 @@ export class CompositionPass {
     current.positionOffsetX = positionOffsetX;
     current.positionOffsetY = positionOffsetY;
     current.visualScale = visualScale;
+    current.premultiplied = premultiplied;
     return current;
   }
 
