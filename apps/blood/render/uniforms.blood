@@ -1,0 +1,100 @@
+/// The uniforms of a processing pass, laid out as `P` in `web/shaders/process.wgsl`.
+namespace voidmesh
+
+/// Where in a block (words).
+const U_RES: u64 = 0
+const U_BLUR: u64 = 28
+const U_BLOOM: u64 = 27
+const U_ORIGIN: u64 = 44
+const U_PALETTE: u64 = 52
+
+@derive(Copy)
+pub struct Size { pub w: u32, pub h: u32 }
+
+@inline pub fn Size.longest(s: Size) -> u32 { std.num.max(s.w, s.h) }
+@inline pub fn Size.pixels(s: Size) -> u64 { s.w.to_u64() * s.h.to_u64() }
+
+/// Which of the shader's effects `p` runs: 0 the original.
+pub fn Params.effect(p: Params) -> u32 {
+    if p.show_original { return 0 }
+    match p.shader { .Halftone => 1, .Blobs => 2, .Melt => 3, .Dithering => 4, .Ascii => 5, .Glass => 6, .Glitch => 7 }
+}
+
+/// The effect's own kind (dither pattern, glyph set, glass, glitch).
+pub fn Params.kind(p: Params) -> u32 {
+    match p.shader { .Dithering => p.dither_kind, .Ascii => p.ascii_kind, .Glass => p.glass_kind, .Glitch => p.glitch_kind, _ => 0 }
+}
+
+priv fn put(mut u: [u32; 128], at: u64, v: f32) { u[at] = v.to_bits() }
+
+pub fn set_res(mut u: [u32; 128], s: Size) {
+    put(mut u, U_RES, s.w.to_f32())
+    put(mut u, U_RES + 1, s.h.to_f32())
+}
+
+/// Where in its target this pass draws.
+pub fn set_origin(mut u: [u32; 128], x: u32, y: u32) {
+    put(mut u, U_ORIGIN, x.to_f32())
+    put(mut u, U_ORIGIN + 1, y.to_f32())
+}
+
+/// A blur or bloom pass: its offset, radius or mix, whether it's bloom's first, and what it reads.
+pub fn set_blur(mut u: [u32; 128], offset: f32, first: bool, src: Size) {
+    put(mut u, U_BLUR, offset)
+    put(mut u, U_BLUR + 1, if first { 1.0 } else { 0.0 })
+    put(mut u, U_BLUR + 2, 1.0 / src.w.to_f32())
+    put(mut u, U_BLUR + 3, 1.0 / src.h.to_f32())
+}
+
+pub fn no_bloom(mut u: [u32; 128]) { put(mut u, U_BLOOM, 0.0) }
+
+/// `p` rendered at `out` for media of `media`: lengths are in media pixels, so they scale with it.
+pub fn uniforms(p: Params, out: Size, media: Size, time: f32) -> [u32; 128] {
+    let u: [u32; 128] = [0; 128]
+    let k = out.longest().to_f32() / std.num.max(media.longest(), 1).to_f32()
+    let cell = (p.size * k).max(1.0)
+    let pal = p.gpu_palette()
+    set_res(mut u, out)
+    // The dither pattern's size is a length, unlike the other shaders' scales.
+    put(mut u, 2, match p.shader { .Dithering => p.scale * k, _ => p.scale })
+    put(mut u, 3, p.intensity)
+    put(mut u, 4, cell)
+    u[5] = match p.shape { .Circle => 0, .Square => 1, .RectV => 2 }
+    u[6] = if p.preserve_colors { 1 } else { 0 }
+    u[7] = p.kind()
+    u[8] = pal.len
+    u[9] = p.effect()
+    u[10] = (if p.ascii_invert { 1 } else { 0 }) | (if p.preserve_colors { 0 } else { 2 })
+    put(mut u, 11, time)
+    match p.shader {
+        .Blobs => put(mut u, 12, p.eagerness)
+        .Glass => {
+            put(mut u, 12, p.glass_angle)
+            put(mut u, 13, p.caustic)
+            put(mut u, 14, p.frostiness)
+            put(mut u, 15, p.highlight)
+            put(mut u, 16, p.dispersion)
+            put(mut u, 17, p.flow)
+        }
+        .Glitch => put(mut u, 12, p.glitch_angle)
+        _ => {}
+    }
+    put(mut u, 18, p.bloom_threshold)
+    put(mut u, 19, p.bloom_softness)
+    put(mut u, 20, if p.show_original { 0.5 } else { p.brightness })
+    put(mut u, 21, if p.show_original { 0.5 } else { p.contrast })
+    put(mut u, 22, if p.show_original { 0.5 } else { p.saturation })
+    let post = p.post && !p.show_original
+    put(mut u, 24, p.grain_size * k)
+    put(mut u, 25, if post && p.grain { p.grain_intensity } else { 0.0 })
+    put(mut u, 26, if post && p.chroma { p.chroma_offset * k } else { 0.0 })
+    put(mut u, U_BLOOM, p.bloom_intensity)
+    put(mut u, 48, k)
+    for i in 0..pal.len.to_u64() {
+        put(mut u, U_PALETTE + i * 4, channel(pal.rgb[i], 16))
+        put(mut u, U_PALETTE + i * 4 + 1, channel(pal.rgb[i], 8))
+        put(mut u, U_PALETTE + i * 4 + 2, channel(pal.rgb[i], 0))
+        put(mut u, U_PALETTE + i * 4 + 3, 1.0)
+    }
+    u
+}

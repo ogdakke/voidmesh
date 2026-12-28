@@ -1,0 +1,11 @@
+/// voidmesh's engine and renderer in Blood, for `wasm32-unknown-unknown`. It imports nothing: a
+/// frame is planned here as a list of commands (`render/frame.blood`) that the page's WebGPU host
+/// (`web/host.ts`) carries out.
+Package {
+    name: "voidmesh"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    entry: "voidmesh.root"
+    caps: []
+    ffi: Ffi { symbols: ["vm_*"] }
+}

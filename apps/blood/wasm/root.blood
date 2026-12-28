@@ -1,0 +1,257 @@
+/// What the page calls. One canvas is a number `vm_open` gives; everything else takes it first.
+///
+/// Arrays cross as a pointer and a length into this module's memory (`blood_alloc`), and the page
+/// copies what a frame planned out of buffers of its own there.
+namespace voidmesh
+
+pub struct Canvas { store: Store, scene: Scene }
+
+@export("vm_open")
+pub fn open(max_layers: u32) -> u64 {
+    let scene = Scene.new()
+    scene.atlas.max_layers = max_layers
+    std.hot.box_new<Canvas>(Canvas { store: Store.new(), scene: move scene })
+}
+
+@export("vm_close")
+pub fn close(c: u64) { std.hot.box_drop<Canvas>(c) }
+
+priv fn with<T>(c: u64, f: (mut Canvas) -> T) -> T {
+    let canvas = std.hot.box_take<Canvas>(c)
+    defer { std.hot.box_put<Canvas>(c, move canvas) }
+    f(mut canvas)
+}
+
+@export("vm_resize")
+pub fn resize(c: u64, w: u32, h: u32) { with(c) { v => v.scene.canvas = Size { w: std.num.max(w, 1), h: std.num.max(h, 1) } } }
+
+@export("vm_budgets")
+pub fn budgets(c: u64, cold: u32, resize: u32, pixels: u32, bytes: u32) {
+    with(c) { v => v.scene.budgets = Budgets { cold, resize, pixels: pixels.to_u64(), bytes: bytes.to_u64() } }
+}
+
+@export("vm_screen_sized")
+pub fn screen_sized(c: u64, on: bool) { with(c) { v => v.scene.screen_sized = on } }
+
+@export("vm_asset")
+pub fn asset(c: u64, w: u32, h: u32, flags: u32) -> u32 { with(c) { v => v.scene.add_asset(Size { w, h }, flags) } }
+
+@export("vm_touch")
+pub fn touch(c: u64, asset: u32) { with(c) { v => v.scene.touch_asset(asset) } }
+
+@export("vm_forget")
+pub fn forget(c: u64, id: u32) { with(c) { v => if v.store.slot(id) is .Some(i) { v.scene.forget(i) } } }
+
+/// Numbers in a look, as `LOOK` in `web/engine.ts` orders them.
+pub const LOOK_LEN: u64 = 55
+
+priv fn whole(v: f32) -> u32 { if v > 0.0 { v.to_u32() } else { 0 } }
+
+priv fn read_look(f: [f32]) -> Params {
+    let pal: [u32; 16] = [0; 16]
+    let len = std.num.min(whole(f[38]), 16)
+    for i in 0..len.to_u64() { pal[i] = whole(f[39 + i]) }
+    let on = f[25] != 0.0
+    Params {
+        shader: match whole(f[0]) { 0 => .Halftone, 1 => .Blobs, 2 => .Melt, 3 => .Dithering, 4 => .Ascii, 5 => .Glass, _ => .Glitch }
+        size: f[1]
+        shape: match whole(f[2]) { 0 => .Circle, 1 => .Square, _ => .RectV }
+        scale: f[3], intensity: f[4]
+        preserve_colors: f[5] != 0.0, reverse_palette: f[6] != 0.0, show_original: f[7] != 0.0
+        palette: Palette { len, rgb: pal }
+        eagerness: f[8], dither_kind: whole(f[9]), ascii_kind: whole(f[10]), ascii_invert: f[11] != 0.0
+        glass_kind: whole(f[12]), glass_angle: f[13], caustic: f[14], frostiness: f[15], highlight: f[16], dispersion: f[17], flow: f[18]
+        glitch_kind: whole(f[19]), glitch_angle: f[20]
+        brightness: f[21], contrast: f[22], saturation: f[23], blur: f[24]
+        post: on, grain: f[26] != 0.0, grain_size: f[27], grain_intensity: f[28]
+        bloom: f[29] != 0.0, bloom_threshold: f[30], bloom_intensity: f[31], bloom_radius: f[32], bloom_softness: f[33]
+        chroma: f[34] != 0.0, chroma_offset: f[35]
+        time_autoplay: f[36] != 0.0, time: f[37]
+    }
+}
+
+/// A look's number; equal ones share it.
+@export("vm_look")
+pub fn look(c: u64, numbers: [f32]) -> u32 {
+    let p = read_look(numbers)
+    with(c) { v => v.store.look(p) }
+}
+
+/// Add entities on top: `what` holds each one's asset and look, `rects` its x, y, width and
+/// height. The first one's id.
+@export("vm_add")
+pub fn add(c: u64, what: [u32], rects: [f32]) -> u32 {
+    let items = Vec.with_capacity<Entity>(what.len() / 2)
+    for i in 0..(what.len() / 2) {
+        items.push(Entity { id: 0, asset: what[i * 2], look: what[i * 2 + 1], x: rects[i * 4], y: rects[i * 4 + 1], w: rects[i * 4 + 2], h: rects[i * 4 + 3] })
+    }
+    let canvas = std.hot.box_take<Canvas>(c)
+    defer { std.hot.box_put<Canvas>(c, move canvas) }
+    canvas.store.add(move items)
+}
+
+@export("vm_restyle")
+pub fn restyle(c: u64, id: u32, look: u32) { with(c) { v => v.store.restyle(id, look) } }
+
+/// Restyle the whole selection, as one edit.
+@export("vm_restyle_selected")
+pub fn restyle_selected(c: u64, numbers: [f32]) {
+    let p = read_look(numbers)
+    with(c) { v => v.store.restyle_selected() { q => q = p } }
+}
+
+@export("vm_camera")
+pub fn camera(c: u64, x: f32, y: f32, zoom: f32) { with(c) { v => v.store.cam = Camera { offset: Vec2 { x, y }, zoom } } }
+
+@export("vm_pan")
+pub fn pan(c: u64, dx: f32, dy: f32) { with(c) { v => v.store.cam = v.store.cam.pan(Vec2 { x: dx, y: dy }) } }
+
+@export("vm_zoom_at")
+pub fn zoom_at(c: u64, x: f32, y: f32, zoom: f32) { with(c) { v => v.store.cam = v.store.cam.zoom_at(Vec2 { x, y }, zoom) } }
+
+@export("vm_fit")
+pub fn fit(c: u64, margin: f32) {
+    with(c) { v =>
+        if v.store.bounds() is .Some(b) {
+            v.store.cam = Camera.fit(b, Vec2 { x: v.scene.canvas.w.to_f32(), y: v.scene.canvas.h.to_f32() }, margin)
+        }
+    }
+}
+
+/// The camera, as x, y and zoom.
+@export("vm_camera_get")
+pub fn camera_get(c: u64, mut out: [f32]) {
+    let cam = with(c) { v => v.store.cam }
+    out[0] = cam.offset.x
+    out[1] = cam.offset.y
+    out[2] = cam.zoom
+}
+
+/// The topmost entity's slot at world point (x, y), or -1.
+@export("vm_hit")
+pub fn hit(c: u64, x: f32, y: f32) -> i32 {
+    with(c) { v =>
+        let found = v.store.hit(Vec2 { x, y }) { _, _ => true }
+        match found { .Some(i) => i.to_i32(), .None => -1 }
+    }
+}
+
+@export("vm_select")
+pub fn select(c: u64, slot: u32, on: bool) { with(c) { v => v.store.select(slot.to_u64(), on) } }
+
+/// Select the first `n` entities.
+@export("vm_select_first")
+pub fn select_first(c: u64, n: u32) {
+    with(c) { v => for i in 0..std.num.min(n.to_u64(), v.store.entities.len()) { v.store.select(i, true) } }
+}
+
+@export("vm_select_all")
+pub fn select_all(c: u64, on: bool) { with(c) { v => v.store.select_all(on) } }
+
+@export("vm_selected")
+pub fn selected(c: u64) -> u32 { with(c) { v => v.store.selected_count.to_u32() } }
+
+@export("vm_count")
+pub fn count(c: u64) -> u32 { with(c) { v => v.store.entities.len().to_u32() } }
+
+/// Open or move a marquee between two world corners. Modes: 1 replace, 2 add, 3 subtract.
+@export("vm_marquee")
+pub fn marquee(c: u64, x0: f32, y0: f32, x1: f32, y1: f32, mode: u32) {
+    let m = Marquee {
+        area: Box2.between(Vec2 { x: x0, y: y0 }, Vec2 { x: x1, y: y1 })
+        mode: match mode { 2 => .Add, 3 => .Subtract, _ => .Replace }
+    }
+    with(c) { v => v.store.marquee = .Some(m) }
+}
+
+/// Close it into the selection, or drop it.
+@export("vm_marquee_end")
+pub fn marquee_end(c: u64, keep: bool) {
+    with(c) { v => if keep { v.store.finish_marquee() } else { v.store.marquee = .None } }
+}
+
+/// The selection dragged this far, in world units.
+@export("vm_drag")
+pub fn drag(c: u64, x: f32, y: f32) { with(c) { v => v.store.drag = .Some(Vec2 { x, y }) } }
+
+@export("vm_drag_end")
+pub fn drag_end(c: u64, keep: bool) {
+    with(c) { v => if keep { v.store.finish_drag() } else { v.store.drag = .None } }
+}
+
+@export("vm_remove_selected")
+pub fn remove_selected(c: u64) { with(c) { v => v.store.remove_selected() } }
+
+@export("vm_undo")
+pub fn undo(c: u64) -> bool { with(c) { v => v.store.undo() } }
+
+@export("vm_redo")
+pub fn redo(c: u64) -> bool { with(c) { v => v.store.redo() } }
+
+/// Plan a frame at `clock` seconds. `out`: lengths of the ops and uniforms, the dirty ranges of
+/// instances and materials, whether there is more to do, and the counters.
+@export("vm_frame")
+pub fn frame(c: u64, clock: f32, mut out: [u32], mut world: [f32]) {
+    let canvas = std.hot.box_take<Canvas>(c)
+    defer { std.hot.box_put<Canvas>(c, move canvas) }
+    canvas.scene.frame.clear()
+    canvas.scene.plan(mut canvas.store, clock)
+    let s = canvas.scene.stats
+    let words: [u32; 18] = [
+        canvas.scene.frame.ops.len().to_u32(), canvas.scene.frame.uniforms.len().to_u32()
+        canvas.scene.inst_dirty.from.to_u32(), canvas.scene.inst_dirty.to.to_u32()
+        canvas.scene.mat_dirty.from.to_u32(), canvas.scene.mat_dirty.to.to_u32()
+        if canvas.scene.busy { 1 } else { 0 }
+        s.visible, s.materials, s.processed, s.uploads, s.unready, s.waiting, s.evicted, s.draws
+        canvas.scene.atlas_layers, (canvas.scene.texture_bytes / 1024).to_u32(), s.instances
+    ]
+    for i in 0..18 { out[i] = words[i] }
+
+    // The world shader's camera, marquee and drag (`World` in `web/shaders/world.wgsl`).
+    let cam = canvas.store.cam
+    world[0] = canvas.scene.canvas.w.to_f32()
+    world[1] = canvas.scene.canvas.h.to_f32()
+    world[2] = cam.zoom
+    world[3] = 0.0
+    world[4] = cam.offset.x
+    world[5] = cam.offset.y
+    if canvas.store.marquee is .Some(m) {
+        world[3] = match m.mode { .Replace => 1.0, .Add => 2.0, .Subtract => 3.0 }
+        world[8] = m.area.x0
+        world[9] = m.area.y0
+        world[10] = m.area.x1
+        world[11] = m.area.y1
+    }
+    let by = canvas.store.drag ?? Vec2 {}
+    world[6] = by.x
+    world[7] = by.y
+}
+
+/// Copy out what the last frame planned.
+@export("vm_ops")
+pub fn ops(c: u64, mut out: [u32]) { with(c) { v => for i in 0..out.len() { out[i] = v.scene.frame.ops[i] } } }
+
+@export("vm_uniforms")
+pub fn uniform_words(c: u64, mut out: [u32]) { with(c) { v => for i in 0..out.len() { out[i] = v.scene.frame.uniforms[i] } } }
+
+/// Copy instances from `from` on; once the host has them all, `vm_uploaded` forgets the ranges.
+@export("vm_insts")
+pub fn insts(c: u64, from: u32, mut out: [Inst]) {
+    with(c) { v => for i in 0..out.len() { out[i] = v.scene.insts[from.to_u64() + i] } }
+}
+
+@export("vm_mats")
+pub fn mats(c: u64, from: u32, mut out: [GpuMat]) {
+    with(c) { v => for i in 0..out.len() { out[i] = v.scene.mats[from.to_u64() + i] } }
+}
+
+@export("vm_uploaded")
+pub fn uploaded(c: u64) {
+    with(c) { v =>
+        v.scene.inst_dirty = Span { from: 0, to: 0 }
+        v.scene.mat_dirty = Span { from: 0, to: 0 }
+    }
+}
+
+/// Keeps every export above in the build.
+pub fn root() -> u32 { 1 }

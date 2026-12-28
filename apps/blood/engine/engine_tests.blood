@@ -1,0 +1,112 @@
+namespace voidmesh
+
+/// `n` unit-spaced 10 × 10 entities in a row.
+fn row(n: u64) -> Store {
+    let s = Store.new()
+    let look = s.look(Params.default())
+    let items = Vec.from_fn(n) { i => Entity { id: 0, asset: 0, look, x: i.to_f32() * 20.0, y: 0.0, w: 10.0, h: 10.0 } }
+    s.add(move items)
+    s
+}
+
+fn xs(s: Store) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for e in s.entities { out.push(e.x) }
+    out
+}
+
+test "zooming keeps the point under the pointer" {
+    let c = Camera { offset: Vec2 { x: 40.0, y: -10.0 }, zoom: 2.0 }
+    let at = Vec2 { x: 300.0, y: 120.0 }
+    let before = c.world(at)
+    let after = c.zoom_at(at, 5.0).world(at)
+    assert (before.x - after.x).abs() < 0.001 && (before.y - after.y).abs() < 0.001
+    assert c.zoom_at(at, 1000.0).zoom == MAX_ZOOM
+}
+
+test "fitting centres what it shows" {
+    let c = Camera.fit(Box2.from_rect(0.0, 0.0, 100.0, 50.0), Vec2 { x: 400.0, y: 400.0 }, 0.0)
+    assert c.zoom == 4.0
+    let mid = c.screen(Vec2 { x: 50.0, y: 25.0 })
+    assert mid.x == 200.0 && mid.y == 200.0
+}
+
+test "equal looks share a number" {
+    let s = Store.new()
+    let a = Params.default()
+    let b = Params.default()
+    b.grain_size = 2.0
+    let i = s.look(a)
+    assert s.look(b) != i
+    assert s.look(a) == i
+}
+
+test "removing and undoing puts entities back in place" {
+    let s = row(600)
+    let before = xs(s)
+    for i in 0..600 { if i % 3 == 0 || i > 580 { s.select(i, true) } }
+    let n = s.selected_count
+    s.remove_selected()
+    assert s.entities.len() == 600 - n
+    assert s.selected_count == 0
+    assert s.slot(0) is .None
+    assert s.undo()
+    assert xs(s) == before
+    for i in 0..600 { assert s.slot(s.entities[i].id) == .Some(i) }
+    assert s.redo()
+    assert s.entities.len() == 600 - n
+}
+
+test "undo walks back through moves, looks and adding" {
+    let s = row(3)
+    s.select(1, true)
+    s.move_selected(Vec2 { x: 5.0, y: 7.0 })
+    s.restyle_selected() { p => p.set_shader(.Ascii) }
+    assert s.params[s.entities[1].look.to_u64()].shader == .Ascii
+    assert s.entities[0].look != s.entities[1].look
+    assert s.undo()
+    assert s.entities[0].look == s.entities[1].look
+    assert s.entities[1].x == 25.0
+    assert s.undo()
+    assert s.entities[1].x == 20.0 && s.entities[1].y == 0.0
+    assert s.undo()
+    assert s.entities.is_empty()
+    assert !s.undo()
+    assert s.redo() && s.redo() && s.redo() && !s.redo()
+    assert s.entities[1].x == 25.0
+}
+
+test "picking takes the topmost solid entity" {
+    let s = Store.new()
+    let look = s.look(Params.default())
+    let items = Vec.from_fn(300) { i => Entity { id: 0, asset: 0, look, x: 0.0, y: 0.0, w: 10.0, h: 10.0 } }
+    s.add(move items)
+    let p = Vec2 { x: 5.0, y: 5.0 }
+    assert s.hit(p) { _, _ => true } == .Some(299)
+    assert s.hit(p) { e, _ => e.id < 7 } == .Some(6)
+    assert s.hit(Vec2 { x: 11.0, y: 5.0 }) { _, _ => true } is .None
+}
+
+test "a marquee replaces, adds and subtracts" {
+    let s = row(520)
+    s.marquee = .Some(Marquee { area: Box2.from_rect(0.0, 0.0, 195.0, 5.0), mode: .Replace })
+    s.finish_marquee()
+    assert s.selected_count == 10
+    s.marquee = .Some(Marquee { area: Box2.from_rect(10000.0, 0.0, 15.0, 5.0), mode: .Add })
+    s.finish_marquee()
+    assert s.selected_count == 11 && s.selected[500]
+    s.marquee = .Some(Marquee { area: Box2.from_rect(0.0, 0.0, 95.0, 5.0), mode: .Subtract })
+    s.finish_marquee()
+    assert s.selected_count == 6
+}
+
+test "only what changed is dirty" {
+    let s = row(1000)
+    assert s.take_dirty() == Span { from: 0, to: 1000 }
+    s.cam = s.cam.pan(Vec2 { x: 100.0, y: 0.0 })
+    let d = s.take_dirty()
+    assert d.from == d.to
+    s.select(700, true)
+    s.move_selected(Vec2 { x: 1.0, y: 0.0 })
+    assert s.take_dirty() == Span { from: 700, to: 701 }
+}

@@ -1,0 +1,220 @@
+/// The effect model: one shader an entity with shared parameters, adjustments and post-processing,
+/// as the web's `ShaderParams`. Defaults and per-shader resets follow its config.
+namespace voidmesh
+
+@derive(Copy, Eq, Show)
+pub enum Shader { Halftone, Blobs, Melt, Dithering, Ascii, Glass, Glitch }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Circle, Square, RectV }
+
+pub const GLASS_FLUTED: u32 = 0
+pub const GLASS_FROSTED: u32 = 1
+pub const GLASS_FLOWING: u32 = 2
+
+pub const MAX_COLORS: u64 = 16
+
+/// Up to sixteen 0xRRGGBB colours, the background first.
+@derive(Copy, Eq)
+pub struct Palette {
+    pub len: u32
+    pub rgb: [u32; 16]
+}
+
+pub fn Palette.of(colors: [u32]) -> Palette {
+    let p = Palette { len: std.num.min(colors.len(), MAX_COLORS).to_u32(), rgb: [0; 16] }
+    for i in 0..p.len.to_u64() { p.rgb[i] = colors[i] }
+    p
+}
+
+@inline fn channel(c: u32, shift: u32) -> f32 { ((c >> shift) & 0xff).to_f32() / 255.0 }
+
+pub fn luminance(c: u32) -> f32 {
+    0.2126 * channel(c, 16) + 0.7152 * channel(c, 8) + 0.0722 * channel(c, 0)
+}
+
+pub fn black_and_white() -> Palette { Palette.of([0x000000, 0xffffff]) }
+
+@derive(Copy, Eq)
+pub struct Params {
+    pub shader: Shader = .Dithering
+    pub size: f32 = 1.0
+    pub shape: Shape = .Circle
+    pub scale: f32 = 1.0
+    pub intensity: f32 = 1.0
+    pub preserve_colors: bool = false
+    pub reverse_palette: bool = false
+    pub show_original: bool = false
+    pub palette: Palette
+    pub eagerness: f32 = 0.5
+    /// 0 to 4: Bayer 2, 4 and 8, white noise, blue noise.
+    pub dither_kind: u32 = 2
+    /// 0 to 3: standard, extended, binary, minimal.
+    pub ascii_kind: u32 = 0
+    pub ascii_invert: bool = false
+    pub glass_kind: u32 = GLASS_FROSTED
+    pub glass_angle: f32 = 0.0
+    pub caustic: f32 = 1.0
+    pub frostiness: f32 = 0.8
+    pub highlight: f32 = 0.1
+    pub dispersion: f32 = 0.6
+    pub flow: f32 = 0.5
+    /// 0 to 3: channel shift, scanline, block corrupt, pixel smear.
+    pub glitch_kind: u32 = 0
+    pub glitch_angle: f32 = 0.0
+    pub brightness: f32 = 0.5
+    pub contrast: f32 = 0.5
+    pub saturation: f32 = 0.5
+    pub blur: f32 = 0.0
+    /// Off skips grain, bloom and chromatic aberration, keeping their own switches.
+    pub post: bool = true
+    pub grain: bool = true
+    pub grain_size: f32 = 1.0
+    pub grain_intensity: f32 = 0.12
+    pub bloom: bool = true
+    pub bloom_threshold: f32 = 0.5
+    pub bloom_intensity: f32 = 0.15
+    pub bloom_radius: f32 = 21.0
+    pub bloom_softness: f32 = 0.1
+    pub chroma: bool = false
+    pub chroma_offset: f32 = 2.0
+    pub time_autoplay: bool = true
+    /// The effect's clock, in seconds, while it isn't playing by itself.
+    pub time: f32 = 0.0
+}
+
+pub fn Params.default() -> Params { Params { palette: black_and_white() } }
+
+/// Switch shader, with the web's forced resets for a good first look.
+pub fn Params.set_shader(mut p: Params, s: Shader) {
+    if p.shader == s { return }
+    p.shader = s
+    p.blur = 0.0
+    match s {
+        .Dithering => { p.size = 1.0; p.preserve_colors = false }
+        .Halftone => { p.size = 10.0; p.shape = .Circle; p.scale = 1.0 }
+        .Blobs => {
+            p.size = 10.0
+            p.eagerness = 0.4
+            p.scale = 0.5
+            p.intensity = 0.5
+            p.shape = .Circle
+            p.preserve_colors = true
+        }
+        .Melt => { p.size = 8.0; p.shape = .RectV; p.scale = 2.0 }
+        .Ascii => { p.size = 12.0; p.scale = 1.0 }
+        .Glass => {
+            p.post = true
+            p.chroma = true
+            p.chroma_offset = 6.0
+            p.glass_angle = 0.0
+            p.caustic = 0.1
+            let kind = p.glass_kind
+            p.set_glass_kind(kind)
+        }
+        .Glitch => {
+            p.preserve_colors = true
+            let kind = p.glitch_kind
+            p.set_glitch_kind(kind)
+        }
+    }
+}
+
+pub fn Params.set_glass_kind(mut p: Params, kind: u32) {
+    p.glass_kind = kind
+    p.scale = 1.0
+    p.intensity = 1.0
+    match kind {
+        0 => { p.size = 20.0; p.blur = 5.0 }
+        2 => { p.size = 40.0; p.intensity = 4.0; p.scale = 1.55; p.blur = 0.0 }
+        _ => { p.size = 6.0; p.blur = 3.0 }
+    }
+}
+
+pub fn Params.set_glitch_kind(mut p: Params, kind: u32) {
+    p.glitch_kind = kind
+    p.scale = 1.0
+    match kind {
+        1 => { p.size = 3.0; p.intensity = 1.0 }
+        2 => { p.size = 8.0; p.intensity = 2.0 }
+        3 => { p.size = 50.0; p.intensity = 2.0 }
+        _ => { p.size = 25.0; p.intensity = 1.0 }
+    }
+}
+
+/// The output depends on the effect's clock: flowing glass.
+pub fn Params.uses_time(p: Params) -> bool {
+    !p.show_original && p.shader == .Glass && p.glass_kind == GLASS_FLOWING
+}
+
+/// The output changes every frame on its own.
+pub fn Params.animated(p: Params) -> bool { p.uses_time() && p.time_autoplay }
+
+pub fn Params.neutral(p: Params) -> bool {
+    p.show_original || (p.brightness == 0.5 && p.contrast == 0.5 && p.saturation == 0.5)
+}
+
+pub fn Params.has_bloom(p: Params) -> bool {
+    p.post && p.bloom && p.bloom_intensity > 0.0 && !p.show_original
+}
+
+/// Anything runs after the effect pass.
+pub fn Params.has_post(p: Params) -> bool {
+    p.has_bloom() || (p.post && !p.show_original && ((p.grain && p.grain_intensity > 0.0) || p.chroma))
+}
+
+/// The effect pass is all there is to do.
+pub fn Params.one_pass(p: Params) -> bool {
+    p.neutral() && (p.show_original || p.blur == 0.0) && !p.has_post()
+}
+
+/// The palette as the shader reads it: the background first, the rest by luminance.
+pub fn Params.gpu_palette(p: Params) -> Palette {
+    if p.shader == .Glass { return black_and_white() }
+    let out = p.palette
+    let n = out.len.to_u64()
+    if p.reverse_palette {
+        for i in 0..n { out.rgb[i] = p.palette.rgb[n - 1 - i] }
+    }
+    if n > 2 {
+        // Insertion sort: stable, and sixteen at most.
+        for i in 2..n {
+            let c = out.rgb[i]
+            let j = i
+            while j > 1 && luminance(out.rgb[j - 1]) > luminance(c) {
+                out.rgb[j] = out.rgb[j - 1]
+                j -= 1
+            }
+            out.rgb[j] = c
+        }
+    }
+    out
+}
+
+/// A dual-Kawase blur: halvings and sample offset, and how much of a blur one level deeper to mix
+/// in so that a growing blur doesn't jump between levels.
+pub struct Blur { levels: u32 = 0, offset: f32 = 0.0, mix: f32 = 0.0 }
+
+/// The last part of each level's range fades into the next level.
+const BLUR_FADE: f32 = 0.3
+
+/// The blur for `value` pixels.
+pub fn blur_of(value: f32) -> Blur {
+    if value <= 0.001 { return Blur {} }
+    let breaks: [f32; 8] = [0.3, 2.0, 6.0, 14.0, 24.0, 36.0, 48.0, 60.0]
+    let lo: f32 = 0.0
+    for i in 0..8 {
+        if value <= breaks[i] {
+            let t = (value - lo) / (breaks[i] - lo)
+            let level = i.to_u32() + 1
+            if i == 7 { return Blur { levels: level, offset: t * 0.5 } }
+            let pure = 1.0 - BLUR_FADE
+            if t < pure { return Blur { levels: level, offset: t / pure * 0.5 } }
+            let mix = (t - pure) / BLUR_FADE
+            if mix >= 0.999 { return Blur { levels: level + 1 } }
+            return Blur { levels: level, offset: 0.5, mix: if mix > 0.001 { mix } else { 0.0 } }
+        }
+        lo = breaks[i]
+    }
+    Blur { levels: 8, offset: 0.5 }
+}
